@@ -1,0 +1,33 @@
+{
+  "generated_at": "2026-12-23T10:30:17.606344+00:00",
+  "model": "gemini-3.5-flash-lite",
+  "total_intents_available": 40,
+  "scenarios_selected": 25,
+  "scenarios_skipped": 1,
+  "api_requests_completed": 18,
+  "api_execution_success_rate_percent": 72.0,
+  "agent_metrics_available": 0,
+  "heuristic_assertions_passed": 4,
+  "heuristic_assertions_total": 17,
+  "heuristic_assertion_pass_rate_percent": 23.53,
+  "task_success_rate_percent": null,
+  "task_success_note": "Requires review of actual tool outputs and scenario expectations. HTTP completion and response heuristics are not equivalent to task success.",
+  "manual_review_required": 17,
+  "detected_obvious_constraint_violations": 0,
+  "constraint_violation_details": [],
+  "average_api_latency_ms": 12176.59,
+  "average_agent_latency_ms": null,
+  "average_model_calls_per_scenario": null,
+  "average_tool_calls_per_scenario": null,
+  "total_prompt_tokens": 0,
+  "total_candidate_tokens": 0,
+  "total_reported_tokens": 0,
+  "estimated_cost_usd": null,
+  "cost_note": "Pricing rates not configured.",
+  "skipped_scenarios": [
+    {
+      "scenario_id": 6,
+      "reason": "Referenced restaurant does not exist in dataset"
+    }
+  ]
+}

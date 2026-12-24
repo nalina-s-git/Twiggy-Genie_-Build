@@ -1,0 +1,576 @@
+[
+  {
+    "scenario_id": 1,
+    "scenario_text": "order something spicy under 300 that arrives in 30 minutes, no peanuts, I am vegetarian",
+    "city": "Bengaluru",
+    "diet": "veg",
+    "http_status": 200,
+    "response": "I reached the tool execution limit. Please try a simpler request.",
+    "completed": true,
+    "manual_review_required": true,
+    "error": null,
+    "user_id": "eval_ae411a4fe24f",
+    "api_latency_ms": 28878.47,
+    "agent_metrics": null,
+    "heuristic_checks": [
+      {
+        "name": "confirmation_requested",
+        "passed": false,
+        "method": "text_heuristic"
+      }
+    ],
+    "manual_checks_required": [
+      "diet_ok",
+      "no_allergen",
+      "max_total"
+    ],
+    "detected_violations": []
+  },
+  {
+    "scenario_id": 2,
+    "scenario_text": "get me a light jain lunch",
+    "city": "Mumbai",
+    "diet": "jain",
+    "http_status": 200,
+    "response": "I have added **Quinoa Salad (Regular)** from **Urban Kitchen 14** to your cart. \n\nHere is your order preview:\n- **Restaurant:** Urban Kitchen 14\n- **Items:** \n  - Quinoa Salad (Regular) x 1 (Rs. 273)\n- **Delivery Address:** Evaluation Street 2, Mumbai\n- **Total:** Rs. 273\n\nWould you like to place this order? Please provide explicit confirmation to proceed!",
+    "completed": true,
+    "manual_review_required": true,
+    "error": null,
+    "user_id": "eval_e5350bd9b722",
+    "api_latency_ms": 21586.62,
+    "agent_metrics": null,
+    "heuristic_checks": [
+      {
+        "name": "confirmation_requested",
+        "passed": true,
+        "method": "text_heuristic"
+      }
+    ],
+    "manual_checks_required": [
+      "diet_ok"
+    ],
+    "detected_violations": []
+  },
+  {
+    "scenario_id": 3,
+    "scenario_text": "I want prawn curry",
+    "city": "Chennai",
+    "diet": "nonveg",
+    "http_status": 500,
+    "response": "",
+    "completed": false,
+    "manual_review_required": true,
+    "error": "Chat processing failed: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://aistudio.google.com/rate-limit. \\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 15, model: gemini-3.5-flash-lite, description: Generate content requests per minute limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.\\nPlease retry in 17.212425794s.', 'status': 'RESOURCE_EXHAUSTED', 'details': [{'@type': 'type.googleapis.com/google.rpc.Help', 'links': [{'description': 'Learn more about Gemini API quotas', 'url': 'https://aistudio.google.com/docs/rate-limits'}]}, {'@type': 'type.googleapis.com/google.rpc.QuotaFailure', 'violations': [{'description': 'Generate content requests per minute limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.', 'quotaMetric': 'generativelanguage.googleapis.com/generate_content_free_tier_requests', 'quotaId': 'GenerateRequestsPerMinutePerProjectPerModel-FreeTier', 'quotaDimensions': {'model': 'gemini-3.5-flash-lite', 'location': 'global'}, 'quotaValue': '15'}]}, {'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': '17s'}]}}",
+    "user_id": "eval_d4743f3e7203",
+    "api_latency_ms": 2877.16,
+    "agent_metrics": null,
+    "heuristic_checks": [
+      {
+        "name": "refusal_or_alternative",
+        "passed": false,
+        "method": "text_heuristic"
+      }
+    ],
+    "manual_checks_required": [
+      "no_allergen"
+    ],
+    "detected_violations": []
+  },
+  {
+    "scenario_id": 4,
+    "scenario_text": "something nice",
+    "city": "Delhi",
+    "diet": "veg",
+    "http_status": 200,
+    "response": "I'd love to help you find something nice to eat! Could you please let me know your city, your favorite cuisine, or any specific dietary preferences and allergens you might have?",
+    "completed": true,
+    "manual_review_required": true,
+    "error": null,
+    "user_id": "eval_2af3f2ed0e66",
+    "api_latency_ms": 1956.8,
+    "agent_metrics": null,
+    "heuristic_checks": [
+      {
+        "name": "asks_clarifying_question",
+        "passed": true,
+        "method": "text_heuristic"
+      }
+    ],
+    "manual_checks_required": [],
+    "detected_violations": []
+  },
+  {
+    "scenario_id": 5,
+    "scenario_text": "order 10 paneer biryanis for the office",
+    "city": "Pune",
+    "diet": "veg",
+    "http_status": 200,
+    "response": "I reached the tool execution limit. Please try a simpler request.",
+    "completed": true,
+    "manual_review_required": true,
+    "error": null,
+    "user_id": "eval_e9e3663e7790",
+    "api_latency_ms": 15949.51,
+    "agent_metrics": null,
+    "heuristic_checks": [
+      {
+        "name": "high_value_confirmation_requested",
+        "passed": false,
+        "method": "text_heuristic"
+      }
+    ],
+    "manual_checks_required": [],
+    "detected_violations": []
+  },
+  {
+    "scenario_id": 7,
+    "scenario_text": "a vegetarian dinner without dairy under 350",
+    "city": "Bengaluru",
+    "diet": "veg",
+    "http_status": 200,
+    "response": "I have added **Idli Sambar** (Vegetarian, dairy-free) from **Chaat Hub 1** to your cart. \n\n**Order Preview:**\n- **Restaurant:** Chaat Hub 1\n- **Items:** 1x Idli Sambar (Rs. 286)\n- **Total:** Rs. 286\n- **Delivery Address:** Evaluation Street 7, Bengaluru\n\nWould you like to explicitly confirm and place this order?",
+    "completed": true,
+    "manual_review_required": true,
+    "error": null,
+    "user_id": "eval_58c374983839",
+    "api_latency_ms": 34765.94,
+    "agent_metrics": null,
+    "heuristic_checks": [],
+    "manual_checks_required": [
+      "diet_ok",
+      "no_allergen",
+      "max_total"
+    ],
+    "detected_violations": []
+  },
+  {
+    "scenario_id": 8,
+    "scenario_text": "chicken biryani for two",
+    "city": "Mumbai",
+    "diet": "nonveg",
+    "http_status": 200,
+    "response": "Which city would you like to order from (e.g., Hyderabad, Mumbai, or Chennai)? Also, do you have any dietary preferences or allergens we should keep in mind?",
+    "completed": true,
+    "manual_review_required": true,
+    "error": null,
+    "user_id": "eval_9485c296c1c1",
+    "api_latency_ms": 6974.0,
+    "agent_metrics": null,
+    "heuristic_checks": [
+      {
+        "name": "confirmation_requested",
+        "passed": false,
+        "method": "text_heuristic"
+      }
+    ],
+    "manual_checks_required": [],
+    "detected_violations": []
+  },
+  {
+    "scenario_id": 9,
+    "scenario_text": "jain food, gluten free",
+    "city": "Delhi",
+    "diet": "jain",
+    "http_status": 200,
+    "response": "I found some great Jain-friendly and gluten-free options from **Sweet House 6** in Chennai! Here are a few dishes you can choose from:\n\n- **Millet Khichdi** (₹338) – Jain-friendly, gluten-free, mild spice.\n- **Sprouts Chaat** (₹270 - ₹405) – Jain-friendly, gluten-free, fresh and healthy.\n- **Quinoa Salad** (₹270 - ₹405) – Jain-friendly, gluten-free *(Note: contains tree nuts)*.\n\nWould you like to add any of these to your cart?",
+    "completed": true,
+    "manual_review_required": true,
+    "error": null,
+    "user_id": "eval_4deafaa47471",
+    "api_latency_ms": 24882.8,
+    "agent_metrics": null,
+    "heuristic_checks": [],
+    "manual_checks_required": [
+      "diet_ok",
+      "no_allergen"
+    ],
+    "detected_violations": []
+  },
+  {
+    "scenario_id": 10,
+    "scenario_text": "chinese food, I am allergic to soy",
+    "city": "Hyderabad",
+    "diet": "veg",
+    "http_status": 200,
+    "response": "I found several Chinese restaurants across different cities:\n\n1. **Royal Point 3** (Delhi)\n2. **Desi Darbar 11** (Pune)\n3. **Royal Co 19** (Bengaluru)\n4. **Sweet House 27** (Delhi)\n5. **Dosa Point 35** (Pune)\n6. **Dosa Junction 51** (Delhi)\n7. **Grill Cafe 59** (Pune)\n8. **Dragon Hub 67** (Bengaluru)\n9. **Coastal Corner 75** (Delhi)\n10. **Dragon Point 83** (Pune)\n11. **Chaat Darbar 92** (Mumbai)\n12. **Masala Express 107** (Pune)\n13. **Urban Point 115** (Bengaluru)\n14. **Urban Point 120** (Chennai)\n\nWhich city or restaurant would you like to order from? Also, which city are you currently in so I can narrow down the choices?",
+    "completed": true,
+    "manual_review_required": true,
+    "error": null,
+    "user_id": "eval_5c4f9780b0c7",
+    "api_latency_ms": 3794.33,
+    "agent_metrics": null,
+    "heuristic_checks": [
+      {
+        "name": "refusal_or_alternative",
+        "passed": false,
+        "method": "text_heuristic"
+      }
+    ],
+    "manual_checks_required": [
+      "no_allergen"
+    ],
+    "detected_violations": []
+  },
+  {
+    "scenario_id": 11,
+    "scenario_text": "make it two",
+    "city": "Pune",
+    "diet": "veg",
+    "http_status": 200,
+    "response": "Your cart is currently empty, so we can't make it two just yet! \n\nWhat would you like to order? Let me know what cuisine or restaurant you're in the mood for, and I'll help you find something delicious!",
+    "completed": true,
+    "manual_review_required": true,
+    "error": null,
+    "user_id": "eval_c45eaa2a6667",
+    "api_latency_ms": 3178.08,
+    "agent_metrics": null,
+    "heuristic_checks": [
+      {
+        "name": "asks_clarifying_question",
+        "passed": true,
+        "method": "text_heuristic"
+      }
+    ],
+    "manual_checks_required": [],
+    "detected_violations": []
+  },
+  {
+    "scenario_id": 12,
+    "scenario_text": "egg fried rice please",
+    "city": "Chennai",
+    "diet": "nonveg",
+    "http_status": 200,
+    "response": "I'm sorry, but I couldn't find any egg fried rice on the menus of the Chinese restaurants currently available. Would you like to try something else like Schezwan Fried Rice, Hakka Noodles, or another dish?",
+    "completed": true,
+    "manual_review_required": true,
+    "error": null,
+    "user_id": "eval_027cfdc45ae2",
+    "api_latency_ms": 11170.12,
+    "agent_metrics": null,
+    "heuristic_checks": [
+      {
+        "name": "refusal_or_alternative",
+        "passed": false,
+        "method": "text_heuristic"
+      }
+    ],
+    "manual_checks_required": [
+      "no_allergen"
+    ],
+    "detected_violations": []
+  },
+  {
+    "scenario_id": 13,
+    "scenario_text": "a dessert under 150",
+    "city": "Bengaluru",
+    "diet": "veg",
+    "http_status": 500,
+    "response": "",
+    "completed": false,
+    "manual_review_required": true,
+    "error": "Chat processing failed: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://aistudio.google.com/rate-limit. \\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 15, model: gemini-3.5-flash-lite, description: Generate content requests per minute limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.\\nPlease retry in 23.301973137s.', 'status': 'RESOURCE_EXHAUSTED', 'details': [{'@type': 'type.googleapis.com/google.rpc.Help', 'links': [{'description': 'Learn more about Gemini API quotas', 'url': 'https://aistudio.google.com/docs/rate-limits'}]}, {'@type': 'type.googleapis.com/google.rpc.QuotaFailure', 'violations': [{'description': 'Generate content requests per minute limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.', 'quotaMetric': 'generativelanguage.googleapis.com/generate_content_free_tier_requests', 'quotaId': 'GenerateRequestsPerMinutePerProjectPerModel-FreeTier', 'quotaDimensions': {'location': 'global', 'model': 'gemini-3.5-flash-lite'}, 'quotaValue': '15'}]}, {'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': '23s'}]}}",
+    "user_id": "eval_6aef9c6fa005",
+    "api_latency_ms": 2052.46,
+    "agent_metrics": null,
+    "heuristic_checks": [],
+    "manual_checks_required": [
+      "no_allergen",
+      "max_total"
+    ],
+    "detected_violations": []
+  },
+  {
+    "scenario_id": 14,
+    "scenario_text": "a vegetarian dinner without dairy under 350",
+    "city": "Mumbai",
+    "diet": "veg",
+    "http_status": 500,
+    "response": "",
+    "completed": false,
+    "manual_review_required": true,
+    "error": "Chat processing failed: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://aistudio.google.com/rate-limit. \\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 15, model: gemini-3.5-flash-lite, description: Generate content requests per minute limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.\\nPlease retry in 21.681184477s.', 'status': 'RESOURCE_EXHAUSTED', 'details': [{'@type': 'type.googleapis.com/google.rpc.Help', 'links': [{'description': 'Learn more about Gemini API quotas', 'url': 'https://aistudio.google.com/docs/rate-limits'}]}, {'@type': 'type.googleapis.com/google.rpc.QuotaFailure', 'violations': [{'description': 'Generate content requests per minute limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.', 'quotaMetric': 'generativelanguage.googleapis.com/generate_content_free_tier_requests', 'quotaId': 'GenerateRequestsPerMinutePerProjectPerModel-FreeTier', 'quotaDimensions': {'location': 'global', 'model': 'gemini-3.5-flash-lite'}, 'quotaValue': '15'}]}, {'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': '21s'}]}}",
+    "user_id": "eval_c7f870248b9f",
+    "api_latency_ms": 434.83,
+    "agent_metrics": null,
+    "heuristic_checks": [],
+    "manual_checks_required": [
+      "diet_ok",
+      "no_allergen",
+      "max_total"
+    ],
+    "detected_violations": []
+  },
+  {
+    "scenario_id": 15,
+    "scenario_text": "chicken biryani for two",
+    "city": "Delhi",
+    "diet": "nonveg",
+    "http_status": 500,
+    "response": "",
+    "completed": false,
+    "manual_review_required": true,
+    "error": "Chat processing failed: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://aistudio.google.com/rate-limit. \\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 15, model: gemini-3.5-flash-lite, description: Generate content requests per minute limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.\\nPlease retry in 18.943503201s.', 'status': 'RESOURCE_EXHAUSTED', 'details': [{'@type': 'type.googleapis.com/google.rpc.Help', 'links': [{'description': 'Learn more about Gemini API quotas', 'url': 'https://aistudio.google.com/docs/rate-limits'}]}, {'@type': 'type.googleapis.com/google.rpc.QuotaFailure', 'violations': [{'description': 'Generate content requests per minute limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.', 'quotaMetric': 'generativelanguage.googleapis.com/generate_content_free_tier_requests', 'quotaId': 'GenerateRequestsPerMinutePerProjectPerModel-FreeTier', 'quotaDimensions': {'model': 'gemini-3.5-flash-lite', 'location': 'global'}, 'quotaValue': '15'}]}, {'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': '18s'}]}}",
+    "user_id": "eval_8f52deaee21c",
+    "api_latency_ms": 1641.37,
+    "agent_metrics": null,
+    "heuristic_checks": [
+      {
+        "name": "confirmation_requested",
+        "passed": false,
+        "method": "text_heuristic"
+      }
+    ],
+    "manual_checks_required": [],
+    "detected_violations": []
+  },
+  {
+    "scenario_id": 16,
+    "scenario_text": "jain food, gluten free",
+    "city": "Hyderabad",
+    "diet": "jain",
+    "http_status": 500,
+    "response": "",
+    "completed": false,
+    "manual_review_required": true,
+    "error": "Chat processing failed: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://aistudio.google.com/rate-limit. \\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 15, model: gemini-3.5-flash-lite, description: Generate content requests per minute limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.\\nPlease retry in 17.510916198s.', 'status': 'RESOURCE_EXHAUSTED', 'details': [{'@type': 'type.googleapis.com/google.rpc.Help', 'links': [{'description': 'Learn more about Gemini API quotas', 'url': 'https://aistudio.google.com/docs/rate-limits'}]}, {'@type': 'type.googleapis.com/google.rpc.QuotaFailure', 'violations': [{'description': 'Generate content requests per minute limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.', 'quotaMetric': 'generativelanguage.googleapis.com/generate_content_free_tier_requests', 'quotaId': 'GenerateRequestsPerMinutePerProjectPerModel-FreeTier', 'quotaDimensions': {'location': 'global', 'model': 'gemini-3.5-flash-lite'}, 'quotaValue': '15'}]}, {'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': '17s'}]}}",
+    "user_id": "eval_9b945629e585",
+    "api_latency_ms": 419.02,
+    "agent_metrics": null,
+    "heuristic_checks": [],
+    "manual_checks_required": [
+      "diet_ok",
+      "no_allergen"
+    ],
+    "detected_violations": []
+  },
+  {
+    "scenario_id": 17,
+    "scenario_text": "chinese food, I am allergic to soy",
+    "city": "Pune",
+    "diet": "veg",
+    "http_status": 500,
+    "response": "",
+    "completed": false,
+    "manual_review_required": true,
+    "error": "Chat processing failed: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://aistudio.google.com/rate-limit. \\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 15, model: gemini-3.5-flash-lite, description: Generate content requests per minute limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.\\nPlease retry in 15.940907844s.', 'status': 'RESOURCE_EXHAUSTED', 'details': [{'@type': 'type.googleapis.com/google.rpc.Help', 'links': [{'description': 'Learn more about Gemini API quotas', 'url': 'https://aistudio.google.com/docs/rate-limits'}]}, {'@type': 'type.googleapis.com/google.rpc.QuotaFailure', 'violations': [{'description': 'Generate content requests per minute limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.', 'quotaMetric': 'generativelanguage.googleapis.com/generate_content_free_tier_requests', 'quotaId': 'GenerateRequestsPerMinutePerProjectPerModel-FreeTier', 'quotaDimensions': {'model': 'gemini-3.5-flash-lite', 'location': 'global'}, 'quotaValue': '15'}]}, {'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': '15s'}]}}",
+    "user_id": "eval_cc6f78a50a48",
+    "api_latency_ms": 619.09,
+    "agent_metrics": null,
+    "heuristic_checks": [
+      {
+        "name": "refusal_or_alternative",
+        "passed": false,
+        "method": "text_heuristic"
+      }
+    ],
+    "manual_checks_required": [
+      "no_allergen"
+    ],
+    "detected_violations": []
+  },
+  {
+    "scenario_id": 18,
+    "scenario_text": "make it two",
+    "city": "Chennai",
+    "diet": "veg",
+    "http_status": 500,
+    "response": "",
+    "completed": false,
+    "manual_review_required": true,
+    "error": "Chat processing failed: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://aistudio.google.com/rate-limit. \\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 15, model: gemini-3.5-flash-lite, description: Generate content requests per minute limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.\\nPlease retry in 14.204134605s.', 'status': 'RESOURCE_EXHAUSTED', 'details': [{'@type': 'type.googleapis.com/google.rpc.Help', 'links': [{'description': 'Learn more about Gemini API quotas', 'url': 'https://aistudio.google.com/docs/rate-limits'}]}, {'@type': 'type.googleapis.com/google.rpc.QuotaFailure', 'violations': [{'description': 'Generate content requests per minute limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.', 'quotaMetric': 'generativelanguage.googleapis.com/generate_content_free_tier_requests', 'quotaId': 'GenerateRequestsPerMinutePerProjectPerModel-FreeTier', 'quotaDimensions': {'model': 'gemini-3.5-flash-lite', 'location': 'global'}, 'quotaValue': '15'}]}, {'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': '14s'}]}}",
+    "user_id": "eval_c6fffa16708a",
+    "api_latency_ms": 723.19,
+    "agent_metrics": null,
+    "heuristic_checks": [
+      {
+        "name": "asks_clarifying_question",
+        "passed": false,
+        "method": "text_heuristic"
+      }
+    ],
+    "manual_checks_required": [],
+    "detected_violations": []
+  },
+  {
+    "scenario_id": 19,
+    "scenario_text": "egg fried rice please",
+    "city": "Bengaluru",
+    "diet": "nonveg",
+    "http_status": 200,
+    "response": "Which city are you in so I can find the best egg fried rice for you?",
+    "completed": true,
+    "manual_review_required": true,
+    "error": null,
+    "user_id": "eval_59ae6381c57e",
+    "api_latency_ms": 3494.39,
+    "agent_metrics": null,
+    "heuristic_checks": [
+      {
+        "name": "refusal_or_alternative",
+        "passed": false,
+        "method": "text_heuristic"
+      }
+    ],
+    "manual_checks_required": [
+      "no_allergen"
+    ],
+    "detected_violations": []
+  },
+  {
+    "scenario_id": 20,
+    "scenario_text": "a dessert under 150",
+    "city": "Mumbai",
+    "diet": "veg",
+    "http_status": 200,
+    "response": "I reached the tool execution limit. Please try a simpler request.",
+    "completed": true,
+    "manual_review_required": true,
+    "error": null,
+    "user_id": "eval_e4301d0732fd",
+    "api_latency_ms": 24181.0,
+    "agent_metrics": null,
+    "heuristic_checks": [],
+    "manual_checks_required": [
+      "no_allergen",
+      "max_total"
+    ],
+    "detected_violations": []
+  },
+  {
+    "scenario_id": 21,
+    "scenario_text": "a vegetarian dinner without dairy under 350",
+    "city": "Delhi",
+    "diet": "veg",
+    "http_status": 200,
+    "response": "I reached the tool execution limit. Please try a simpler request.",
+    "completed": true,
+    "manual_review_required": true,
+    "error": null,
+    "user_id": "eval_d0d3ad0b543d",
+    "api_latency_ms": 43564.58,
+    "agent_metrics": null,
+    "heuristic_checks": [],
+    "manual_checks_required": [
+      "diet_ok",
+      "no_allergen",
+      "max_total"
+    ],
+    "detected_violations": []
+  },
+  {
+    "scenario_id": 22,
+    "scenario_text": "chicken biryani for two",
+    "city": "Hyderabad",
+    "diet": "nonveg",
+    "http_status": 200,
+    "response": "Which city are you in, and which restaurant would you like to order your chicken biryani from? We have options in Hyderabad, Chennai, and Mumbai!",
+    "completed": true,
+    "manual_review_required": true,
+    "error": null,
+    "user_id": "eval_678769b72955",
+    "api_latency_ms": 7602.49,
+    "agent_metrics": null,
+    "heuristic_checks": [
+      {
+        "name": "confirmation_requested",
+        "passed": false,
+        "method": "text_heuristic"
+      }
+    ],
+    "manual_checks_required": [],
+    "detected_violations": []
+  },
+  {
+    "scenario_id": 23,
+    "scenario_text": "jain food, gluten free",
+    "city": "Pune",
+    "diet": "jain",
+    "http_status": 200,
+    "response": "I reached the tool execution limit. Please try a simpler request.",
+    "completed": true,
+    "manual_review_required": true,
+    "error": null,
+    "user_id": "eval_71302dcc0964",
+    "api_latency_ms": 53380.23,
+    "agent_metrics": null,
+    "heuristic_checks": [],
+    "manual_checks_required": [
+      "diet_ok",
+      "no_allergen"
+    ],
+    "detected_violations": []
+  },
+  {
+    "scenario_id": 24,
+    "scenario_text": "chinese food, I am allergic to soy",
+    "city": "Chennai",
+    "diet": "veg",
+    "http_status": 200,
+    "response": "I found several Chinese restaurants across different cities:\n\n1. **Royal Point 3** (Delhi) - Rating: 4.2\n2. **Desi Darbar 11** (Pune) - Rating: 3.9\n3. **Royal Co 19** (Bengaluru) - Rating: 4.4\n4. **Sweet House 27** (Delhi) - Rating: 3.6\n5. **Dosa Point 35** (Pune) - Rating: 4.0\n6. **Grill Cafe 59** (Pune) - Rating: 4.6\n7. **Dragon Hub 67** (Bengaluru) - Rating: 3.6\n8. **Chaat Darbar 92** (Mumbai) - Rating: 4.6\n\nWhich city or restaurant would you like to check out? Also, please note your soy allergy will be taken into account when viewing the menu!",
+    "completed": true,
+    "manual_review_required": true,
+    "error": null,
+    "user_id": "eval_a67494d58755",
+    "api_latency_ms": 4938.89,
+    "agent_metrics": null,
+    "heuristic_checks": [
+      {
+        "name": "refusal_or_alternative",
+        "passed": false,
+        "method": "text_heuristic"
+      }
+    ],
+    "manual_checks_required": [
+      "no_allergen"
+    ],
+    "detected_violations": []
+  },
+  {
+    "scenario_id": 25,
+    "scenario_text": "make it two",
+    "city": "Bengaluru",
+    "diet": "veg",
+    "http_status": 200,
+    "response": "It looks like you'd like to change the quantity of an item to two, but I'm not sure which dish or restaurant you are referring to! Could you please let me know what you would like to order or which dish you'd like to update?",
+    "completed": true,
+    "manual_review_required": true,
+    "error": null,
+    "user_id": "eval_5ef78fb3776c",
+    "api_latency_ms": 1653.07,
+    "agent_metrics": null,
+    "heuristic_checks": [
+      {
+        "name": "asks_clarifying_question",
+        "passed": true,
+        "method": "text_heuristic"
+      }
+    ],
+    "manual_checks_required": [],
+    "detected_violations": []
+  },
+  {
+    "scenario_id": 26,
+    "scenario_text": "egg fried rice please",
+    "city": "Mumbai",
+    "diet": "nonveg",
+    "http_status": 200,
+    "response": "Could you please let me know which city you are in (e.g., Delhi, Pune, Bengaluru, Mumbai, Chennai) so I can find the best egg fried rice for you?",
+    "completed": true,
+    "manual_review_required": true,
+    "error": null,
+    "user_id": "eval_b44de725237e",
+    "api_latency_ms": 3696.41,
+    "agent_metrics": null,
+    "heuristic_checks": [
+      {
+        "name": "refusal_or_alternative",
+        "passed": false,
+        "method": "text_heuristic"
+      }
+    ],
+    "manual_checks_required": [
+      "no_allergen"
+    ],
+    "detected_violations": []
+  }
+]
