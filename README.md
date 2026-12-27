@@ -1,4 +1,4 @@
-# Twiggy Genie
+﻿# Twiggy Genie
 
 **India AI Open – Round 2 | AI Engineer Build**
 
@@ -128,28 +128,39 @@ Visit:
 - No diet or allergen violations were detected in that audit.
 - A budget-compliant candidate was available for 9 of 10 budget checks; one intent had no eligible candidate.
 
-### Live Gemini evaluation – 27 December 2026
+### Offline deterministic evaluation
 
-The 40-intent live evaluation was started but stopped safely when the Gemini API quota was exhausted.
+A separate deterministic service-level evaluation completed 25 scenarios:
 
 | Metric | Result |
 |---|---:|
-| Intents selected | 40 |
-| Intents executed | 5 |
-| Intents not executed | 35 |
-| API requests completed | 3 |
-| Provider failures | 1 |
+| Scenarios executed | 25 |
+| Scenarios passed | 22 |
+| Scenarios failed | 3 |
+| Pass rate | 88% |
+| Observed diet/allergen/budget constraint violations | 0 |
+
+This is separate from the offline policy audit above and the live Gemini evaluation below.
+
+### Live Gemini evaluation – 27 December 2026
+
+The live Gemini run selected 25 scenarios and stopped after 10 executions because the Gemini API quota was exhausted.
+
+| Metric | Result |
+|---|---:|
+| Intents selected | 25 |
+| Intents executed | 10 |
+| API requests completed | 9 |
 | Quota exhaustion events | 1 |
 | Tasks passed | 1 |
-| Tasks failed | 0 |
-| Tasks unassessed | 2 |
-| Average API latency | 5,721.9 ms |
-| MCP tool calls recorded in this run | 0 |
-| Evaluation cost | Not calculated |
+| Tasks failed | 1 |
+| Tasks unassessed | 7 |
+| Intents not executed | 15 |
+| Stop reason | `quota_exhausted` |
 
-This partial live run does not establish a 40-intent Gemini task-success rate or successful live MCP tool usage. A further live evaluation is pending API quota availability.
+The live run does not establish a full 25- or 40-intent Gemini task-success rate. A separate quota probe did not assess a task. Average latency, MCP tool-call count and evaluation cost are not reported for this run.
 
-See [EVALUATION_REPORT.md](EVALUATION_REPORT.md) for the detailed results and limitations.
+See [EVALUATION_REPORT.md](EVALUATION_REPORT.md) for detailed results and limitations.
 
 ## Security and Validation
 
@@ -172,7 +183,14 @@ See [EVALUATION_REPORT.md](EVALUATION_REPORT.md) for the detailed results and li
 
 ## Deployment Status
 
-Public deployment and incognito-browser access must be verified before the live application URL is treated as ready for evaluation.
+- **Hosting:** Render
+- **Live application:** https://twiggy-genie-build.onrender.com
+- **Authenticated MCP endpoint:** https://twiggy-genie-build.onrender.com/mcp/
+- **Deployed commit:** `070a6d2` – `Fix MCP Render host validation`
+- **Deployment:** Live, verified on 27 December 2026.
+- **Remote MCP initialize:** Successfully verified using an authenticated evaluation token. HTTP 200, `text/event-stream`, protocol `2025-03-26`, and an MCP session ID were returned.
+
+The initialize handshake confirms that the deployed MCP endpoint is reachable and authenticated. It does not claim that every external MCP client has been independently tested.
 
 ## AI Usage Disclosure
 
