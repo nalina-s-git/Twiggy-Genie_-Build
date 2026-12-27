@@ -1,9 +1,9 @@
+
+import os
 import logging
-logger = logging.getLogger(__name__)
-
-
 import jwt
 
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp.server.mcpserver import MCPServer, Context
 from mcp.server.auth.provider import TokenVerifier, AccessToken
 from mcp.server.auth.settings import AuthSettings
@@ -13,6 +13,20 @@ from app.commerce import commerce
 from app.cart import cart_service
 from app.orders import order_service
 from app.auth import JWT_SECRET, JWT_ALGORITHM
+
+
+logger = logging.getLogger(__name__)
+
+
+MCP_PUBLIC_BASE_URL = os.getenv(
+    "MCP_PUBLIC_BASE_URL",
+    "http://127.0.0.1:8000"
+).strip().rstrip("/")
+
+if not MCP_PUBLIC_BASE_URL.startswith(("http://", "https://")):
+    raise RuntimeError(
+        "MCP_PUBLIC_BASE_URL must be an absolute HTTP(S) URL"
+    )
 
 
 class JWTTokenVerifier(TokenVerifier):
@@ -62,7 +76,7 @@ class JWTTokenVerifier(TokenVerifier):
 
         except Exception as exc:
             logger.error(
-               "MCP token verification failed: %s",
+                "MCP token verification failed: %s",
                 type(exc).__name__
             )
             return None
@@ -72,8 +86,8 @@ mcp = MCPServer(
     name="Twiggy Genie",
     token_verifier=JWTTokenVerifier(),
     auth=AuthSettings(
-        issuer_url="http://localhost:8000",
-        resource_server_url="http://localhost:8000/mcp",
+        issuer_url=MCP_PUBLIC_BASE_URL,
+        resource_server_url=f"{MCP_PUBLIC_BASE_URL}/mcp",
         required_scopes=["twiggy"],
         validate_token_resource=False
     )
@@ -411,6 +425,19 @@ def cancel_order(
     )
 
 
+transport_security = TransportSecuritySettings(
+    enable_dns_rebinding_protection=True,
+    allowed_hosts=[
+        "twiggy-genie-build.onrender.com",
+        "twiggy-genie-build.onrender.com:*",
+        "localhost",
+        "localhost:*",
+        "127.0.0.1",
+        "127.0.0.1:*",
+    ],
+)
+
 mcp_app = mcp.streamable_http_app(
-    streamable_http_path="/"
+    streamable_http_path="/",
+    transport_security=transport_security,
 )
