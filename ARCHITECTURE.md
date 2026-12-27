@@ -42,57 +42,6 @@ flowchart TD
 
 &#x20;   AGENT --> GEMINI\[Google Gemini API]
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 ## System Architecture
 
 ![Twiggy Genie System Architecture](twiggy-system-architecture.png)
