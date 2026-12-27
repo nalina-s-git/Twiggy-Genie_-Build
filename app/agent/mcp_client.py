@@ -1,10 +1,11 @@
+import os
 import httpx2
 
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 
-MCP_SERVER_URL = "http://127.0.0.1:8000/mcp/"
+MCP_SERVER_URL = os.getenv("MCP_SERVER_URL") or f"http://127.0.0.1:{os.getenv('PORT', '8000')}/mcp/"
 
 
 async def get_mcp_tools(token: str):
