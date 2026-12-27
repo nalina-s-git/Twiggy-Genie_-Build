@@ -1,3 +1,6 @@
+import logging
+logger = logging.getLogger(__name__)
+
 
 import jwt
 
@@ -19,26 +22,27 @@ class JWTTokenVerifier(TokenVerifier):
             payload = jwt.decode(
                 token,
                 JWT_SECRET,
-                algorithms=[JWT_ALGORITHM]
+                algorithms=[JWT_ALGORITHM],
+                options={"require": ["exp", "sub"]}
             )
 
             user_id = payload.get("sub")
             expires_at = payload.get("exp")
 
-            print("\n--- MCP AUTH DIAGNOSTICS ---")
-            print("MCP USER STORE ID:", id(users))
-            print("MCP USERS:", list(users.keys()))
-            print("TOKEN USER ID:", user_id)
+            logger.debug("diagnostic_event_redacted")
+            logger.debug("diagnostic_event_redacted")
+            logger.debug("diagnostic_event_redacted")
+            logger.debug("diagnostic_event_redacted")
 
             if not user_id:
-                print("MCP AUTH ERROR: Token has no user ID")
+                logger.debug("diagnostic_event_redacted")
                 return None
 
             if user_id not in users:
-                print("MCP AUTH ERROR: User not found:", user_id)
+                logger.debug("diagnostic_event_redacted")
                 return None
 
-            print("MCP AUTH SUCCESS:", user_id)
+            logger.debug("diagnostic_event_redacted")
 
             return AccessToken(
                 token=token,
@@ -49,15 +53,15 @@ class JWTTokenVerifier(TokenVerifier):
             )
 
         except jwt.ExpiredSignatureError:
-            print("MCP AUTH ERROR: Token has expired")
+            logger.debug("diagnostic_event_redacted")
             return None
 
         except jwt.InvalidTokenError as exc:
-            print("MCP AUTH ERROR: Invalid JWT:", repr(exc))
+            logger.debug("diagnostic_event_redacted")
             return None
 
         except Exception as exc:
-            print("MCP TOKEN VERIFICATION ERROR:", repr(exc))
+            logger.debug("diagnostic_event_redacted")
             return None
 
 
@@ -91,8 +95,8 @@ def get_user_id(ctx: Context) -> str:
         None
     )
 
-    print("MCP TOOL USER STORE ID:", id(users))
-    print("MCP TOOL USER ID:", user_id)
+    logger.debug("diagnostic_event_redacted")
+    logger.debug("diagnostic_event_redacted")
 
     if not user_id or user_id not in users:
         raise ValueError("Unauthenticated user")
@@ -105,28 +109,33 @@ def search_restaurants(
     city: str = "",
     cuisine: str = "",
     min_rating: float | None = None,
-    query: str = ""
+    query: str = "",
+    open_only: bool = True,
+    ctx: Context = None
 ):
-    """Search open restaurants by city, cuisine, rating and general query."""
+    """Search restaurants by city, cuisine, rating and availability."""
 
-    print("\n--- RESTAURANT SEARCH STARTED ---")
-    print("SEARCH CITY:", city)
-    print("SEARCH CUISINE:", cuisine)
-    print("SEARCH QUERY:", query)
-    print("MIN RATING:", min_rating)
+    user_id = get_user_id(ctx)
+    logger.debug("diagnostic_event_redacted")
+    logger.debug("diagnostic_event_redacted")
+    logger.debug("diagnostic_event_redacted")
+    logger.debug("diagnostic_event_redacted")
+    logger.debug("diagnostic_event_redacted")
+    logger.debug("diagnostic_event_redacted")
 
     try:
         result = commerce.search_restaurants(
             city=city or None,
             cuisine=cuisine or None,
             min_rating=min_rating,
-            query=query or None
+            query=query or None,
+            open_only=open_only
         )
 
-        print("RAW RESTAURANT SEARCH RESULT:", repr(result))
+        logger.debug("diagnostic_event_redacted")
 
         if result is None:
-            print("RESTAURANT SEARCH WARNING: Result is None")
+            logger.debug("diagnostic_event_redacted")
 
             return {
                 "success": False,
@@ -136,7 +145,7 @@ def search_restaurants(
             }
 
         if isinstance(result, list):
-            print("RESTAURANT SEARCH COUNT:", len(result))
+            logger.debug("diagnostic_event_redacted")
 
             return {
                 "success": True,
@@ -150,10 +159,10 @@ def search_restaurants(
             }
 
         if isinstance(result, dict):
-            print("RESTAURANT SEARCH DICTIONARY:", result)
+            logger.debug("diagnostic_event_redacted")
             return result
 
-        print("RESTAURANT SEARCH UNEXPECTED TYPE:", type(result))
+        logger.debug("diagnostic_event_redacted")
 
         return {
             "success": True,
@@ -161,7 +170,7 @@ def search_restaurants(
         }
 
     except Exception as exc:
-        print("RESTAURANT SEARCH ERROR:", repr(exc))
+        logger.debug("diagnostic_event_redacted")
 
         return {
             "success": False,

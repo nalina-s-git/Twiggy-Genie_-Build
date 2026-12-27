@@ -1,3 +1,6 @@
+import logging
+logger = logging.getLogger(__name__)
+
 from collections import defaultdict
 
 
@@ -25,30 +28,46 @@ def clear_conversation(user_id: str):
 
 def set_pending_confirmation(
     user_id: str,
-    confirmation_id: str,
+    confirmation,
     is_high_value: bool = False
 ):
+    if not user_id:
+        raise ValueError("User ID is required")
+
+    if isinstance(confirmation, dict):
+        confirmation_id = confirmation.get("confirmation_id")
+        high_value = bool(confirmation.get("high_value", is_high_value))
+        preview = confirmation.get("preview")
+        created_at = confirmation.get("created_at")
+        high_value_confirmed = bool(
+            confirmation.get("high_value_confirmed", False)
+        )
+    else:
+        confirmation_id = confirmation
+        high_value = bool(is_high_value)
+        preview = None
+        created_at = None
+        high_value_confirmed = False
+
+    if not isinstance(confirmation_id, str) or not confirmation_id:
+        raise ValueError("Valid confirmation ID is required")
+
     pending_confirmations[user_id] = {
         "confirmation_id": confirmation_id,
-        "is_high_value": is_high_value,
-        "high_value_confirmed": False
+        "preview": preview,
+        "high_value": high_value,
+        "is_high_value": high_value,
+        "high_value_confirmed": high_value_confirmed,
+        "created_at": created_at
     }
 
-    print(
-        "PENDING CONFIRMATION SAVED:",
-        user_id,
-        confirmation_id
-    )
+    logger.debug("diagnostic_event_redacted")
 
 
 def get_pending_confirmation(user_id: str):
     confirmation = pending_confirmations.get(user_id)
 
-    print(
-        "PENDING CONFIRMATION LOOKUP:",
-        user_id,
-        "FOUND" if confirmation else "NOT FOUND"
-    )
+    logger.debug("diagnostic_event_redacted")
 
     return confirmation
 
@@ -59,16 +78,10 @@ def mark_high_value_confirmed(user_id: str):
     if confirmation:
         confirmation["high_value_confirmed"] = True
 
-        print(
-            "HIGH VALUE CONFIRMATION MARKED:",
-            user_id
-        )
+        logger.debug("diagnostic_event_redacted")
 
 
 def clear_pending_confirmation(user_id: str):
     pending_confirmations.pop(user_id, None)
 
-    print(
-        "PENDING CONFIRMATION CLEARED:",
-        user_id
-    )
+    logger.debug("diagnostic_event_redacted")

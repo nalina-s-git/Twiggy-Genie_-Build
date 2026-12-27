@@ -1,12 +1,40 @@
 
 from app.commerce import commerce
 from app.user_store import users
+from functools import wraps
+from threading import RLock
+
+
+def _cart_operation_locked(method):
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return wrapped
 
 
 class CartService:
     def __init__(self):
         self.carts = {}
+        self._lock = RLock()
 
+    def _validate_budget(self, profile, items):
+        budget = getattr(profile, "budget", None)
+        if budget is None:
+            return
+
+        total = sum(
+            float(item["price"]) * int(item["quantity"])
+            for item in items
+        )
+
+        if total > float(budget):
+            raise ValueError(
+                f"Cart total ?{total:.2f} exceeds your budget "
+                f"?{float(budget):.2f}"
+            )
+
+    @_cart_operation_locked
     def add_to_cart(self, user_id, dish_id, quantity=1):
         if not isinstance(quantity, int) or isinstance(quantity, bool) or quantity < 1:
             raise ValueError("Quantity must be a positive integer")
@@ -80,29 +108,31 @@ class CartService:
                 "This dish contains an allergen in your profile"
             )
 
-        user_cart = self.carts.setdefault(user_id, {
-            "restaurant_id": restaurant["id"],
-            "items": []
-        })
+        existing_cart = self.carts.get(user_id)
 
-        if user_cart["restaurant_id"] != restaurant["id"]:
+        if (
+            existing_cart
+            and existing_cart["restaurant_id"] != restaurant["id"]
+        ):
             raise ValueError(
                 "Your cart already contains items from another restaurant. "
                 "Clear the cart before switching restaurants."
             )
 
+        proposed_items = (
+            [item.copy() for item in existing_cart["items"]]
+            if existing_cart else []
+        )
+
         existing = next(
-            (
-                item for item in user_cart["items"]
-                if item["dish_id"] == dish_id
-            ),
+            (item for item in proposed_items if item["dish_id"] == dish_id),
             None
         )
 
         if existing:
             existing["quantity"] += quantity
         else:
-            user_cart["items"].append({
+            proposed_items.append({
                 "dish_id": dish["id"],
                 "restaurant_id": restaurant["id"],
                 "name": dish["name"],
@@ -110,8 +140,17 @@ class CartService:
                 "price": dish["price"]
             })
 
+        self._validate_budget(profile, proposed_items)
+
+        user_cart = self.carts.setdefault(user_id, {
+            "restaurant_id": restaurant["id"],
+            "items": []
+        })
+        user_cart["items"] = proposed_items
+
         return self.view_cart(user_id)
 
+    @_cart_operation_locked
     def set_quantity(self, user_id, dish_id, quantity):
         """
         Set an existing cart item's quantity to an exact value.
@@ -137,6 +176,19 @@ class CartService:
         if existing is None:
             raise ValueError("Dish not found in your cart")
 
+        profile = users.get(user_id)
+        if profile is None:
+            raise ValueError("User profile not found")
+
+        proposed_items = [item.copy() for item in cart["items"]]
+        proposed_item = next(
+            item for item in proposed_items
+            if item["dish_id"] == dish_id
+        )
+        proposed_item["quantity"] = quantity
+
+        self._validate_budget(profile, proposed_items)
+
         existing["quantity"] = quantity
 
         return self.view_cart(user_id)
@@ -148,6 +200,7 @@ class CartService:
         """
         return self.set_quantity(user_id, dish_id, quantity)
 
+    @_cart_operation_locked
     def view_cart(self, user_id):
         cart = self.carts.get(user_id)
 
@@ -171,6 +224,7 @@ class CartService:
             "total": total
         }
 
+    @_cart_operation_locked
     def remove_from_cart(self, user_id, dish_id):
         cart = self.carts.get(user_id)
 
@@ -192,6 +246,7 @@ class CartService:
 
         return self.view_cart(user_id)
 
+    @_cart_operation_locked
     def clear_cart(self, user_id):
         self.carts.pop(user_id, None)
         return self.view_cart(user_id)

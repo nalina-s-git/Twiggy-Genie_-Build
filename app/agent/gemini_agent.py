@@ -1,18 +1,37 @@
+import asyncio
 import os
 import re
 import json
 import time
 import uuid
 import threading
+import logging
 
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+from contextvars import ContextVar
+
+logger = logging.getLogger(__name__)
+
+
+def _log_output(*values, sep=" ", **_kwargs):
+    """Route former console diagnostics through the module logger."""
+    message = sep.join(str(value) for value in values)
+    if "ERROR]" in message or "FATAL" in message:
+        logger.error("%s", message)
+    else:
+        logger.debug("%s", message)
 
 from dotenv import load_dotenv
 from google import genai
 
 from app.user_store import users
-from app.agent.mcp_client import call_mcp_tool, get_mcp_tools
+from app.commerce import commerce as commerce_service
+from app.orders import order_service
+from app.agent.mcp_client import (
+    call_mcp_tool as _async_call_mcp_tool,
+    get_mcp_tools as _async_get_mcp_tools,
+)
 from app.agent.conversation_store import (
     set_pending_confirmation,
     get_pending_confirmation,
@@ -25,10 +44,71 @@ load_dotenv()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
-if not GEMINI_API_KEY:
-    raise RuntimeError("GEMINI_API_KEY is missing from .env")
+# Keep commerce and authenticated MCP available even when the optional
+# Gemini agent is not configured. The agent entry point reports a clear
+# configuration error when /api/chat is called without a key.
+client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
-client = genai.Client(api_key=GEMINI_API_KEY)
+
+# ============================================================
+# AUTHENTICATED SYNC/ASYNC MCP BRIDGE
+# ============================================================
+# The agent's routing/tool loop is synchronous, while mcp_client is async.
+# run_gemini_agent() dispatches the synchronous flow to a worker thread.
+# These adapters run each HTTP MCP operation on that worker's own event loop.
+# The JWT is request-scoped via ContextVar and is never stored globally.
+
+_MCP_AUTH_TOKEN = ContextVar("twiggy_mcp_auth_token", default=None)
+
+
+def _get_request_mcp_token():
+    token = _MCP_AUTH_TOKEN.get()
+    if not isinstance(token, str) or not token.strip():
+        raise RuntimeError("Authenticated MCP token is missing.")
+    return token
+
+
+def _assert_no_running_event_loop():
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    raise RuntimeError(
+        "Synchronous MCP adapter must run in the agent worker thread."
+    )
+
+
+def _normalize_mcp_tool_name(tool_name):
+    """Translate legacy commerce-prefixed names to exposed MCP tool names."""
+    if not isinstance(tool_name, str) or not tool_name.strip():
+        raise ValueError("MCP tool name is required.")
+
+    normalized = tool_name.strip()
+    if normalized.startswith("commerce."):
+        normalized = normalized[len("commerce."):]
+    return normalized
+
+
+def call_mcp_tool(tool_name, arguments):
+    """Sync adapter preserving existing call_mcp_tool(name, args) sites."""
+    _assert_no_running_event_loop()
+    token = _get_request_mcp_token()
+    tool_name = _normalize_mcp_tool_name(tool_name)
+    return asyncio.run(
+        _async_call_mcp_tool(
+            token=token,
+            tool_name=tool_name,
+            arguments=arguments,
+        )
+    )
+
+
+def get_mcp_tools():
+    """Sync adapter preserving existing get_mcp_tools() call sites."""
+    _assert_no_running_event_loop()
+    token = _get_request_mcp_token()
+    return asyncio.run(_async_get_mcp_tools(token=token))
+
 
 
 # ============================================================
@@ -76,10 +156,19 @@ def check_rate_limit(user_id):
 
 METRICS_LOCK = threading.Lock()
 
-METRICS_DIR = Path("data")
-METRICS_DIR.mkdir(parents=True, exist_ok=True)
+# Always write metrics relative to the project root, not the shell's CWD.
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_metrics_override = os.getenv("TWIGGY_AGENT_METRICS_PATH", "").strip()
+if _metrics_override:
+    _metrics_candidate = Path(_metrics_override)
+    METRICS_FILE = (
+        _metrics_candidate
+        if _metrics_candidate.is_absolute()
+        else PROJECT_ROOT / _metrics_candidate
+    ).resolve()
+else:
+    METRICS_FILE = (PROJECT_ROOT / "data" / "agent_metrics.jsonl").resolve()
 
-METRICS_FILE = METRICS_DIR / "agent_metrics.jsonl"
 
 
 def create_metrics():
@@ -87,12 +176,25 @@ def create_metrics():
         "request_id": str(uuid.uuid4()),
         "started_at": datetime.now(timezone.utc).isoformat(),
         "tool_calls": 0,
+        "model": GEMINI_MODEL,
+        "model_calls": 0,
+        "tool_call_names": [],
+        "prompt_tokens": 0,
+        "candidate_tokens": 0,
+        "total_tokens": 0,
+        "latency_ms": 0.0,
+        "outcome": "started",
         "mcp_tool_executions": 0,
         "menu_calls": 0,
         "restaurant_search_calls": 0,
         "cart_modified": False,
         "order_placed": False,
-        "error": None
+        "error": None,
+        "error_code": None,
+        "provider_status": None,
+        "policy_refusal": False,
+        "eta_constraint_rejection": None,
+        "pending_confirmation_created": False,
     }
 
 
@@ -110,6 +212,7 @@ def save_metrics(metrics):
             timezone.utc
         ).isoformat()
 
+        METRICS_FILE.parent.mkdir(parents=True, exist_ok=True)
         with METRICS_LOCK:
             with open(
                 METRICS_FILE,
@@ -121,36 +224,275 @@ def save_metrics(metrics):
                 )
 
     except Exception as error:
-        print(f"[METRICS ERROR] {error}")
+        _log_output(f"[METRICS ERROR] {error}")
 
 
 # ============================================================
 # GEMINI RESPONSE GENERATION
 # ============================================================
 
+
+def normalize_gemini_contents(contents):
+    """
+    Ensure every Gemini Content object uses only supported roles:
+    user or model. Tool/function response content is sent as user.
+    """
+
+    if not isinstance(contents, (list, tuple)):
+        return contents
+
+    normalized = []
+    adjusted = 0
+
+    for item in contents:
+        payload = None
+
+        if isinstance(item, dict):
+            payload = dict(item)
+        else:
+            dumper = getattr(item, "model_dump", None)
+
+            if callable(dumper):
+                try:
+                    payload = dumper(exclude_none=True)
+                except TypeError:
+                    payload = dumper()
+                except Exception:
+                    payload = None
+
+            if not isinstance(payload, dict):
+                role_value = getattr(item, "role", None)
+                parts_value = getattr(item, "parts", None)
+
+                if role_value is not None and parts_value is not None:
+                    payload = {
+                        "role": role_value,
+                        "parts": parts_value
+                    }
+
+        if not isinstance(payload, dict):
+            normalized.append(item)
+            continue
+
+        raw_role = payload.get("role")
+
+        if raw_role is not None:
+            if hasattr(raw_role, "value"):
+                raw_role = raw_role.value
+
+            role = str(raw_role).strip().lower()
+            role = role.split(".")[-1]
+
+            if role == "assistant":
+                safe_role = "model"
+            elif role in ("user", "model"):
+                safe_role = role
+            else:
+                safe_role = "user"
+
+            if safe_role != role:
+                adjusted += 1
+
+            payload["role"] = safe_role
+
+        normalized.append(payload)
+
+    if adjusted:
+        _log_output(
+            "[GEMINI CONTENT ROLE GUARD] "
+            f"normalized {adjusted} unsupported role(s)"
+        )
+
+    return normalized
+
+
+class GeminiQuotaExceededError(RuntimeError):
+    """Gemini explicitly reported that this project/model quota is exhausted."""
+
+    code = 429
+    status_code = 429
+    error_code = "GEMINI_QUOTA_EXHAUSTED"
+
+
+class GeminiRateLimitedError(RuntimeError):
+    """Gemini capacity/rate limit that was not identified as exhausted quota."""
+
+    code = 429
+    status_code = 429
+    error_code = "GEMINI_RATE_LIMITED"
+
+
+def _provider_error_status(error):
+    status = (
+        getattr(error, "code", None)
+        or getattr(error, "status_code", None)
+        or getattr(error, "status", None)
+    )
+    try:
+        return int(status)
+    except (TypeError, ValueError):
+        return None
+
+
+def _provider_error_text(error):
+    pieces = [str(error)]
+    for attribute in ("message", "status", "details"):
+        value = getattr(error, attribute, None)
+        if value:
+            pieces.append(str(value))
+    return " ".join(pieces).lower()
+
+
+def _is_explicit_quota_exhaustion(error):
+    """Only classify clear quota/spend-limit messages as exhausted quota.
+
+    A bare 429 can also mean temporary shared capacity/rate limiting, so it
+    remains eligible for bounded exponential backoff.
+    """
+    text = _provider_error_text(error)
+    markers = (
+        "you exceeded your current quota",
+        "quota exceeded",
+        "quota has been exceeded",
+        "quota is exhausted",
+        "quota exhausted",
+        "daily request quota",
+        "requests per day quota",
+        "spend cap exceeded",
+        "prepay balance is depleted",
+        "billing details",
+        "check quota",
+        "quota metric",
+        "quota_value",
+        "quota_id",
+        "requests_per_day",
+    )
+    return any(marker in text for marker in markers)
+
+
 def generate_response(
     contents,
     tools=None,
-    system_instruction=None
+    system_instruction=None,
+    metrics=None
 ):
-    """
-    Generate a response using Gemini.
-    """
+    """Call Gemini with bounded retries, but never retry exhausted quota."""
 
     config = {
         "temperature": 0.2,
         "system_instruction": system_instruction
     }
-
     if tools:
         config["tools"] = tools
 
-    return client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=contents,
-        config=config
-    )
-# ============================================================
+    # Retry transient capacity/server errors only. An explicit quota error is
+    # terminal for this request; retrying it three times wastes time and quota.
+    retryable_codes = {429, 500, 502, 503, 504}
+    delays_seconds = (1.0, 2.0)
+
+    for attempt in range(3):
+        started = time.perf_counter()
+        if metrics is not None:
+            metrics["model"] = GEMINI_MODEL
+            metrics["model_calls"] = metrics.get("model_calls", 0) + 1
+
+        try:
+            normalized_contents = normalize_gemini_contents(contents)
+            response = client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=normalized_contents,
+                config=config
+            )
+            elapsed_ms = (time.perf_counter() - started) * 1000
+
+            if metrics is not None:
+                metrics["latency_ms"] = round(
+                    float(metrics.get("latency_ms", 0.0)) + elapsed_ms, 2
+                )
+                usage = getattr(response, "usage_metadata", None)
+                if usage is not None:
+                    metrics["prompt_tokens"] = (
+                        metrics.get("prompt_tokens", 0)
+                        + int(getattr(usage, "prompt_token_count", 0) or 0)
+                    )
+                    metrics["candidate_tokens"] = (
+                        metrics.get("candidate_tokens", 0)
+                        + int(getattr(usage, "candidates_token_count", 0) or 0)
+                    )
+                    metrics["total_tokens"] = (
+                        metrics.get("total_tokens", 0)
+                        + int(getattr(usage, "total_token_count", 0) or 0)
+                    )
+                metrics["outcome"] = "model_response_received"
+                metrics["provider_status"] = 200
+                metrics["error_code"] = None
+            return response
+
+        except Exception as error:
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            if metrics is not None:
+                metrics["latency_ms"] = round(
+                    float(metrics.get("latency_ms", 0.0)) + elapsed_ms, 2
+                )
+
+            status_number = _provider_error_status(error)
+            error_text = _provider_error_text(error)
+            quota_exhausted = (
+                status_number == 429
+                and _is_explicit_quota_exhaustion(error)
+            )
+
+            if quota_exhausted:
+                if metrics is not None:
+                    metrics["outcome"] = "provider_quota_exhausted"
+                    metrics["provider_status"] = 429
+                    metrics["error_code"] = "GEMINI_QUOTA_EXHAUSTED"
+                    metrics["error"] = (
+                        f"{type(error).__name__}; status=429; "
+                        f"{str(error)[:240]}"
+                    )
+                _log_output(
+                    "[GEMINI QUOTA EXHAUSTED] No automatic retry. "
+                    "Check the configured Google AI Studio project/model quota."
+                )
+                raise GeminiQuotaExceededError(
+                    "The configured Gemini API project/model has exceeded "
+                    "its current quota or spend limit."
+                ) from error
+
+            is_retryable = status_number in retryable_codes
+            # A non-quota 429 may be shared-capacity pressure. Give it one
+            # backoff retry only; 5xx errors retain the two-retry policy.
+            retry_allowed = attempt < (1 if status_number == 429 else 2)
+            if is_retryable and retry_allowed:
+                wait_seconds = delays_seconds[attempt]
+                _log_output(
+                    f"[GEMINI RETRY] provider capacity/server error "
+                    f"status={status_number}; attempt {attempt + 1}/3; "
+                    f"waiting {wait_seconds:.0f}s"
+                )
+                time.sleep(wait_seconds)
+                continue
+
+            if metrics is not None:
+                if status_number == 429:
+                    metrics["outcome"] = "provider_rate_limited"
+                    metrics["error_code"] = "GEMINI_RATE_LIMITED"
+                elif status_number in {500, 502, 503, 504}:
+                    metrics["outcome"] = "provider_unavailable"
+                    metrics["error_code"] = "GEMINI_PROVIDER_UNAVAILABLE"
+                else:
+                    metrics["outcome"] = "generation_error"
+                    metrics["error_code"] = "GEMINI_GENERATION_FAILED"
+                metrics["provider_status"] = status_number
+                metrics["error"] = (
+                    f"{type(error).__name__}; status={status_number}; "
+                    f"{str(error)[:240]}"
+                )
+            raise
+
+    raise RuntimeError("Gemini generation retry loop ended unexpectedly")
+
 # SYSTEM INSTRUCTION
 # ============================================================
 
@@ -171,7 +513,9 @@ Your responsibilities:
    with a known allergy.
 
 4. Help users add, update, and remove items from their cart
-   using the available cart tools.
+   using the available cart tools. If the user gives a maximum
+   delivery time, never add an item whose estimated ETA exceeds it.
+   If ETA cannot be estimated, do not claim the time limit is met.
 
 5. Before placing an order, retrieve and show the order
    preview, including the items, quantities, and total amount.
@@ -194,6 +538,28 @@ Your responsibilities:
 10. For orders with a total exceeding Rs. 2000, require an
     additional explicit confirmation before placing the
     order.
+
+Location and profile rules:
+
+- The authenticated profile context is authoritative for the user's
+  default delivery city, diet, allergens, and budget.
+- Search in the authenticated profile city by default. Search another
+  city only when the user explicitly asks for that city.
+- Never recommend a restaurant from a different city as if it could
+  deliver to the user's profile city.
+- Respect the profile diet and budget in every recommendation. Do not
+  treat missing profile fields as permission to ignore known restrictions.
+
+Language support (bonus feature):
+
+- Understand common Hinglish (Hindi written in Latin script mixed with
+  English), including food-ordering phrases such as "mujhe ... chahiye",
+  "bina pyaaz", "kitna price hai", and "order place karo".
+- When the user writes in Hinglish, reply naturally in Hinglish unless they
+  request another language. Keep dish names, restaurant names, IDs, numeric
+  amounts, and MCP tool arguments faithful to the catalog and API schema.
+- Do not infer diet, allergy, address, or confirmation consent from ambiguous
+  Hinglish wording; ask one clear clarification question instead.
 
 General rules:
 
@@ -228,39 +594,42 @@ def get_user_profile(user_id):
         return profile
 
     except Exception as error:
-        print(f"[PROFILE ERROR] {error}")
+        _log_output(f"[PROFILE ERROR] {error}")
         return None
 
 
 def get_authenticated_profile_context(profile):
     """
-    Extract relevant profile information for the agent.
+    Extract the minimum authenticated profile context needed for safe
+    restaurant discovery and recommendations. Do not send the delivery
+    address or precise coordinates to the model.
     """
 
     if not profile:
         return {}
 
-    if isinstance(profile, dict):
-        return {
-            "name": profile.get("name"),
-            "dietary_preferences": profile.get(
-                "dietary_preferences", []
-            ),
-            "allergens": profile.get("allergens", []),
-            "dietary_restrictions": profile.get(
-                "dietary_restrictions", []
-            )
-        }
+    def value(name, default=None):
+        if isinstance(profile, dict):
+            return profile.get(name, default)
+        return getattr(profile, name, default)
+
+    diet = value("diet", "nonveg")
+    city = value("city", "")
+    budget = value("budget", 500)
+    allergens = value("allergens", []) or []
+
+    # Preserve compatibility with older profile shapes while ensuring the
+    # actual UserProfile fields (diet/city/budget) are always represented.
+    dietary_preferences = value("dietary_preferences", []) or []
+    dietary_restrictions = value("dietary_restrictions", []) or []
 
     return {
-        "name": getattr(profile, "name", None),
-        "dietary_preferences": getattr(
-            profile, "dietary_preferences", []
-        ),
-        "allergens": getattr(profile, "allergens", []),
-        "dietary_restrictions": getattr(
-            profile, "dietary_restrictions", []
-        )
+        "diet": str(diet or "nonveg").strip().lower(),
+        "city": str(city or "").strip(),
+        "budget": budget,
+        "allergens": list(allergens) if isinstance(allergens, (list, tuple, set)) else [str(allergens)],
+        "dietary_preferences": dietary_preferences,
+        "dietary_restrictions": dietary_restrictions
     }
 
 
@@ -269,20 +638,26 @@ def get_authenticated_profile_context(profile):
 # ============================================================
 
 ALLERGEN_ALIASES = {
-    "peanut": ["peanut", "peanuts", "groundnut"],
-    "milk": ["milk", "dairy", "cheese", "butter", "cream"],
+    # Keep these canonical labels stable: the agent uses them in user-facing
+    # clarification messages, while the commerce layer independently maps
+    # the same ingredient vocabulary to dataset tags.
+    "peanut": ["peanut", "peanuts", "groundnut", "groundnuts", "ground nuts"],
+    "milk": ["milk", "dairy", "cheese", "butter", "cream", "yogurt", "yoghurt", "curd", "ghee"],
     "egg": ["egg", "eggs"],
-    "soy": ["soy", "soya"],
-    "wheat": ["wheat", "gluten"],
+    "soy": ["soy", "soya", "soybean", "soybeans"],
+    "wheat": ["wheat", "gluten", "barley", "rye"],
     "fish": ["fish"],
     "shellfish": [
-        "shellfish", "prawn", "prawns",
-        "shrimp", "crab", "lobster"
+        "shellfish", "prawn", "prawns", "shrimp", "crab", "lobster",
+        "crayfish", "mussels", "oyster", "oysters", "clam", "clams"
     ],
     "tree nuts": [
-        "almond", "cashew", "walnut",
-        "pistachio", "hazelnut", "tree nuts"
-    ]
+        "tree_nut", "tree nut", "tree nuts", "almond", "almonds",
+        "cashew", "cashews", "walnut", "walnuts", "pistachio",
+        "pistachios", "hazelnut", "hazelnuts", "pecan", "pecans",
+        "macadamia", "brazil nut", "brazil nuts", "pine nut", "pine nuts"
+    ],
+    "sesame": ["sesame", "sesame seed", "sesame seeds", "tahini"]
 }
 
 
@@ -294,14 +669,19 @@ def normalize_allergen_name(allergen):
     if not allergen:
         return None
 
-    normalized = str(allergen).strip().lower()
+    normalized = re.sub(r"[_-]+", " ", str(allergen).strip().lower())
+    normalized = " ".join(normalized.split())
 
     for canonical_name, aliases in ALLERGEN_ALIASES.items():
-        if normalized == canonical_name:
-            return canonical_name
-
-        if normalized in aliases:
-            return canonical_name
+        candidates = [canonical_name, *aliases]
+        for alias in candidates:
+            alias_normalized = re.sub(r"[_-]+", " ", alias.lower())
+            alias_normalized = " ".join(alias_normalized.split())
+            if re.search(
+                rf"(?<![a-z0-9]){re.escape(alias_normalized)}(?![a-z0-9])",
+                normalized,
+            ):
+                return canonical_name
 
     return normalized
 
@@ -321,11 +701,21 @@ def get_profile_allergens(profile):
     if not isinstance(allergens, (list, tuple, set)):
         return set()
 
-    return {
-        normalize_allergen_name(item)
-        for item in allergens
-        if item
-    }
+    normalized = set()
+    for item in allergens:
+        if not item:
+            continue
+        raw = str(item).strip().lower()
+        canonical = normalize_allergen_name(raw)
+        if canonical:
+            normalized.add(canonical)
+        # Bare "nuts" is ambiguous. Treat it conservatively as both peanut
+        # and tree-nut avoidance rather than silently allowing either class.
+        if re.search(r"\bnuts?\b", raw) and not re.search(
+            r"\b(?:peanut|groundnut)\b", raw
+        ):
+            normalized.update({"peanut", "tree nuts"})
+    return normalized
 
 
 def detect_direct_allergen_conflict(message, profile):
@@ -368,8 +758,13 @@ def detect_direct_allergen_conflict(message, profile):
 
             for match in pattern.finditer(message_lower):
                 preceding_text = message_lower[:match.start()]
+                following_text = message_lower[match.end():]
 
+                # Exclusions may be written before OR after the allergen:
+                # "no gluten", "free from gluten", "gluten free", "gluten-free".
                 if exclusion_pattern.search(preceding_text):
+                    continue
+                if re.match(r"^\s*(?:-\s*)?free\b", following_text, re.IGNORECASE):
                     continue
 
                 return allergen
@@ -448,13 +843,20 @@ def extract_json_from_text(text):
 # ============================================================
 
 MENU_REQUEST_PATTERNS = [
-    r"\bshow\s+(?:me\s+)?(?:the\s+)?menu\b",
+    # Allow a diet qualifier between "show me" and "menu". Without this,
+    # requests such as "show me the vegetarian menu" fell through to Gemini,
+    # where the model could merge or rewrite individual menu records.
+    r"\b(?:show|display|view|get|see|open|share|give)\s+(?:me\s+)?"
+    r"(?:(?:the)\s+)?(?:(?:full|entire|complete|all|vegetarian|veg|jain|"
+    r"eggetarian|non[- ]?vegetarian|nonveg|vegan)\s+)*menu\b",
+    r"\b(?:vegetarian|veg|jain|eggetarian|non[- ]?vegetarian|nonveg|vegan)\s+menu\b",
     r"\bdisplay\s+(?:the\s+)?menu\b",
     r"\bview\s+(?:the\s+)?menu\b",
-    r"\bmenu\s+(?:for|of)\b",
+    r"\bmenu\s+(?:for|of|at)\b",
     r"\bwhat\s+(?:food|dishes|items)\s+(?:do\s+you\s+have|are\s+available)\b",
     r"\bavailable\s+(?:food|dishes|items)\b",
-    r"\bshow\s+(?:me\s+)?(?:the\s+)?dishes\b"
+    r"\bshow\s+(?:me\s+)?(?:the\s+)?dishes\b",
+    r"\bget_menu\b"
 ]
 
 
@@ -475,45 +877,112 @@ def detect_menu_request(message):
 
 
 def extract_restaurant_name_from_menu_request(message):
-    """
-    Extract a restaurant name from common menu request formats.
-    """
-
+    """Extract the restaurant name without city details."""
     if not message:
         return None
 
-    text_value = str(message).strip()
+    text_value = " ".join(str(message).strip().split())
+
+    marker = "Current user message:"
+    if marker in text_value:
+        text_value = text_value.rsplit(marker, 1)[-1].strip()
+
+    text_value = text_value.strip(" \t\r\n\"'`")
+
+    def clean_restaurant_name(value):
+        """Remove follow-up instructions without truncating restaurant names."""
+        name = str(value or "").strip(" \t\r\n.,!?;:'\"`")
+        name = re.split(
+            r"(?:[,;.!?]\s*|\s+)(?:(?:and|then|also)\s+)?"
+            r"(?=(?:please\s+)?(?:recommend|suggest|list|show|display|"
+            r"tell|find|search|compare|include|filter|pick|choose|"
+            r"give|add|explain)\b)",
+            name,
+            maxsplit=1,
+            flags=re.IGNORECASE,
+        )[0]
+        return name.strip(" \t\r\n.,!?;:'\"`")
+
+    text_value = re.sub(r"[?.!]+$", "", text_value).strip()
+
+    # Handle requests like:
+    # "Find Chaat Hub 1 in Bengaluru and show me its vegetarian menu."
+    find_match = re.search(
+        r"\b(?:find|search\s+for|look\s+for)\s+(.+?)"
+        r"\s+(?:in|at)\s+(?:Bengaluru|Bangalore|Mumbai|Delhi|Hyderabad|Chennai|Pune)\b",
+        text_value,
+        re.IGNORECASE
+    )
+    if find_match and re.search(
+        r"\b(?:menu|dishes|items|food)\b",
+        text_value,
+        re.IGNORECASE
+    ):
+        name = clean_restaurant_name(find_match.group(1))
+        if name:
+            return name
+
+    # First handle natural-language requests that include a diet qualifier,
+    # a city, and additional instructions after the restaurant name, e.g.
+    # "Show me the vegetarian menu at Chaat Hub 1 in Bengaluru. List ..."
+    # Stop the restaurant capture before a known city or sentence boundary.
+    known_cities = (
+        r"Bengaluru|Bangalore|Mumbai|Delhi|Hyderabad|Chennai|Pune"
+    )
+    contextual_match = re.search(
+        r"\b(?:menu|dishes|items)\s+(?:at|for|of)\s+(.+?)"
+        rf"(?=\s+(?:in\s+|city\s+)(?:{known_cities})\b|[.!?;]|$)",
+        text_value,
+        re.IGNORECASE
+    )
+    if contextual_match:
+        name = clean_restaurant_name(contextual_match.group(1))
+        if name:
+            return name
 
     patterns = [
-        r"(?:menu|dishes|items)\s+(?:for|of)\s+(.+?)\s*[?.!]*$",
-        r"(?:show|display|view)\s+(?:me\s+)?(?:the\s+)?menu\s+(?:for|of)\s+(.+?)\s*[?.!]*$",
-        r"(.+?)\s+(?:restaurant\s+)?menu\s*[?.!]*$"
+        r"^(?:please\s+)?get\s+(?:me\s+)?(?:the\s+)?menu\s+for\s+(?:the\s+)?restaurant\s+(?:named\s+)?(.+)$",
+        r"^(?:please\s+)?(?:show|display|view|get|see|open|share|give)\s+(?:me\s+)?(?:(?:the\s+)?(?:(?:full|entire|complete|all|vegetarian|veg|jain|eggetarian|non[- ]?vegetarian|nonveg|vegan)\s+)*menu)\s+(?:at|for|of)\s+(.+)$",
+        r"^(?:please\s+)?(?:can|could|would)\s+you\s+(?:please\s+)?(?:show|display|view|get|see|open)\s+(?:me\s+)?(?:the\s+)?menu\s+(?:at|for|of)\s+(.+)$",
+        r"^(?:the\s+)?(?:menu|dishes|items)\s+(?:at|for|of)\s+(.+)$",
+        r"^what(?:'s|\s+is)\s+on\s+the\s+menu\s+at\s+(.+)$",
+        r"^(.+?)\s+(?:restaurant\s+)?menu$",
     ]
 
     for pattern in patterns:
-        match = re.search(
-            pattern,
-            text_value,
-            re.IGNORECASE
-        )
+        match = re.search(pattern, text_value, re.IGNORECASE)
+        if not match:
+            continue
 
-        if match:
-            restaurant_name = match.group(1).strip()
+        name = clean_restaurant_name(match.group(1))
 
-            restaurant_name = re.sub(
-                r"\b(please|kindly)\b",
-                "",
-                restaurant_name,
-                flags=re.IGNORECASE
-            ).strip()
+        # Remove a known dataset city when it is supplied as location context.
+        name = re.sub(
+            r"(?:\s*,?\s*)(?:city\s+|in\s+)"
+            r"(?:Bengaluru|Mumbai|Delhi|Hyderabad|Chennai|Pune)\s*$",
+            "",
+            name,
+            flags=re.IGNORECASE
+        ).strip(" \t\r\n.,!?;:'\"`")
 
-            if restaurant_name:
-                return restaurant_name
+        if name:
+            return name
 
     return None
 
 
-# ============================================================
+def extract_restaurant_id_from_menu_request(message):
+    """Extract an explicit dataset restaurant ID from a menu request."""
+    if not isinstance(message, str) or not message.strip():
+        return None
+    match = re.search(
+        r"\b(?:restaurant[_\s]?id\s*[:=]?\s*)?(R\d{3})\b",
+        message.strip(),
+        re.IGNORECASE,
+    )
+    return match.group(1).upper() if match else None
+
+
 # MENU REQUEST MODE
 # ============================================================
 
@@ -541,10 +1010,18 @@ def parse_menu_request(message):
     ):
         mode = "remaining"
 
-    elif re.search(
-        r"\b(?:all|full|entire|complete)\s+(?:menu|dishes|items)\b",
-        text_value
+    elif (
+        re.search(
+            r"\b(?:all|full|entire|complete)\b.{0,35}\b(?:menu|dishes|items)\b",
+            text_value
+        )
+        or re.search(
+            r"\blist\b.{0,60}\b(?:actual\s+)?(?:dish|dishes|items)\b",
+            text_value
+        )
     ):
+        # Explicit requests to list actual dish names/prices should return
+        # the complete filtered list, not only the first page.
         mode = "all"
 
     elif re.search(
@@ -624,99 +1101,84 @@ def extract_quantity(text):
 # ============================================================
 
 def extract_add_to_cart_details(message):
-    """
-    Extract dish name, quantity, and optional restaurant name
-    from an add-to-cart request.
+    """Extract dish, quantity, and restaurant from add-to-cart language.
 
-    Examples:
-      Add dosa to my cart
-      Add 2 dosa to my cart
-      Add dosa from Chaat Hub 1 to my cart
-      I want two paneer rolls from Chaat Hub 1
+    Handles both concise commands and explanatory natural-language requests,
+    for example: "I want to add one dosa from Chaat Hub 1 to my cart. There
+    are multiple variants, so ask me which exact dish I want before adding."
     """
-
-    if not message:
+    if not isinstance(message, str) or not message.strip():
         return None
 
-    text_value = str(message).strip()
-
-    if not text_value:
-        return None
-
-    text_value = re.sub(
-        r"[?.!]+$",
-        "",
-        text_value
-    ).strip()
-
+    text_value = message.strip()
     text_lower = normalize_text(text_value)
 
-    add_patterns = [
+    add_intent_patterns = (
         r"^(?:please\s+)?add\b",
-        r"^(?:i\s+)?(?:want|need|would\s+like)\b",
-        r"^(?:can\s+you\s+)?add\b"
-    ]
-
-    if not any(
-        re.search(pattern, text_lower)
-        for pattern in add_patterns
-    ):
+        r"^(?:i\s+)?(?:want|need)\b",
+        r"^(?:i\s+)?would\s+like\b",
+        r"^(?:can\s+you\s+)?add\b",
+    )
+    if not any(re.search(pattern, text_lower) for pattern in add_intent_patterns):
         return None
 
-    # Remove cart destination suffix before extracting restaurant.
-    text_value = re.sub(
-        r"\s+(?:to|into|in)\s+(?:my\s+)?(?:shopping\s+)?(?:cart|basket)\s*$",
-        "",
-        text_value,
-        flags=re.IGNORECASE
-    ).strip()
-
-    # Remove command prefix.
-    text_value = re.sub(
-        r"^(?:please\s+)?add\s+",
-        "",
-        text_value,
-        flags=re.IGNORECASE
-    ).strip()
-
-    text_value = re.sub(
+    # Strip common command prefixes, including the previously unsupported
+    # "I want to add ..." / "I would like to add ..." forms.
+    prefix_patterns = (
+        r"^(?:please\s+)?i\s+(?:want|need)\s+to\s+add\s+",
+        r"^i\s+would\s+like\s+to\s+add\s+",
+        r"^(?:please\s+)?(?:can\s+you\s+)?add\s+",
         r"^(?:i\s+)?(?:want|need)\s+",
-        "",
-        text_value,
-        flags=re.IGNORECASE
-    ).strip()
-
-    text_value = re.sub(
-        r"^(?:would\s+like\s+)",
-        "",
-        text_value,
-        flags=re.IGNORECASE
-    ).strip()
-
-    # Extract optional restaurant name.
-    restaurant_name = None
-
-    restaurant_match = re.search(
-        r"\s+(?:from|at)\s+(.+)$",
-        text_value,
-        re.IGNORECASE
+        r"^would\s+like\s+",
     )
+    for pattern in prefix_patterns:
+        updated = re.sub(pattern, "", text_value, count=1, flags=re.IGNORECASE)
+        if updated != text_value:
+            text_value = updated.strip()
+            break
 
+    # A cart destination terminates the add command. Ignore any explanation
+    # after it (e.g. "There are multiple variants ...") rather than treating
+    # that prose as part of the restaurant name.
+    text_value = re.sub(
+        r"\s+(?:to|into|in)\s+(?:my\s+)?(?:shopping\s+)?(?:cart|basket)\b.*$",
+        "",
+        text_value,
+        flags=re.IGNORECASE,
+    ).strip()
+
+    # Also remove a trailing clarification/explanation when no cart suffix is
+    # present, while keeping the actual dish and restaurant portion intact.
+    text_value = re.sub(
+        r"\s+(?:there\s+are\s+multiple\s+variants|so\s+ask\s+me|before\s+adding\b).*?$",
+        "",
+        text_value,
+        flags=re.IGNORECASE,
+    ).strip()
+    text_value = re.sub(r"[\s,.;!?]+$", "", text_value).strip()
+
+    # Extract optional restaurant name after the dish phrase.
+    restaurant_name = None
+    restaurant_match = re.search(r"\s+(?:from|at)\s+(.+)$", text_value, re.IGNORECASE)
     if restaurant_match:
         restaurant_name = restaurant_match.group(1).strip()
+        restaurant_name = re.sub(
+            r"\s+in\s+(?:Bengaluru|Bangalore|Mumbai|Delhi|Hyderabad|Chennai|Pune)\s*$",
+            "",
+            restaurant_name,
+            flags=re.IGNORECASE,
+        ).strip(" \t,.;!?")
         text_value = text_value[:restaurant_match.start()].strip()
 
-    # Remove quantity from the beginning of the dish name.
+    # Parse quantity in either digits or words.
     quantity = 1
-
     quantity_match = re.match(
         r"^(\d+|one|two|three|four|five|six|seven|eight|nine|ten|"
         r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|"
         r"seventeen|eighteen|nineteen|twenty)\s+(.+)$",
         text_value,
-        re.IGNORECASE
+        re.IGNORECASE,
     )
-
     if quantity_match:
         quantity = extract_quantity(quantity_match.group(1))
         dish_name = quantity_match.group(2).strip()
@@ -729,9 +1191,8 @@ def extract_add_to_cart_details(message):
     return {
         "dish_name": dish_name,
         "quantity": quantity,
-        "restaurant_name": restaurant_name
+        "restaurant_name": restaurant_name,
     }
-
 
 # ============================================================
 # UPDATE-CART REQUEST PARSING
@@ -905,7 +1366,8 @@ def resolve_dish_for_cart(
         if len(exact_matches) > 1:
             return {
                 "success": False,
-                "error": "Multiple matching dishes found. Please specify the dish."
+                "error": "Multiple matching dishes found. Please specify the dish.",
+                "matches": exact_matches,
             }
 
         if len(partial_matches) == 1:
@@ -917,7 +1379,8 @@ def resolve_dish_for_cart(
         if len(partial_matches) > 1:
             return {
                 "success": False,
-                "error": "Multiple similar dishes found. Please provide the exact dish name."
+                "error": "Multiple similar dishes found. Please provide the exact dish name.",
+                "matches": partial_matches,
             }
 
         return {
@@ -926,7 +1389,7 @@ def resolve_dish_for_cart(
         }
 
     except Exception as error:
-        print(f"[DISH RESOLUTION ERROR] {error}")
+        _log_output(f"[DISH RESOLUTION ERROR] {error}")
 
         return {
             "success": False,
@@ -981,101 +1444,100 @@ def format_menu_result(
     mode="page",
     query=None
 ):
-    """
-    Format menu dishes for the user.
+    """Format filtered MCP menu records without merging variants.
 
-    page      -> First 12 dishes
-    remaining -> Dishes after the first 12
-    all       -> All available dishes
-    search    -> Matching dishes
+    Each source record is rendered independently. Dish IDs, exact names,
+    variants, prices and allergen metadata are preserved so equal display
+    names with different IDs/prices cannot be silently combined.
     """
 
     if not isinstance(dishes, list) or not dishes:
         return "Sorry, no menu items are currently available."
 
-    valid_dishes = [
-        dish for dish in dishes
-        if isinstance(dish, dict)
-    ]
-
+    valid_dishes = [dish for dish in dishes if isinstance(dish, dict)]
     if not valid_dishes:
         return "Sorry, no menu items are currently available."
 
     if mode == "search":
         if not query:
             return "Please tell me which dish you want to search for."
-
         query_lower = normalize_text(query)
-
         valid_dishes = [
             dish for dish in valid_dishes
             if query_lower in normalize_text(
-                dish.get("name")
-                or dish.get("dish_name")
-                or dish.get("title")
-                or ""
+                dish.get("name") or dish.get("dish_name") or dish.get("title") or ""
             )
         ]
-
     elif mode == "remaining":
         valid_dishes = valid_dishes[12:]
-
     elif mode == "page":
         valid_dishes = valid_dishes[:12]
+    # mode == "all" intentionally leaves the full filtered list untouched.
 
     if not valid_dishes:
         if mode == "search":
             return f"No dishes matching '{query}' were found."
-
         if mode == "remaining":
             return "There are no more dishes to display."
-
         return "No matching menu items are available."
 
-    lines = ["Here are the available menu items:\n"]
+    lines = ["Here are the available menu items. Each row is a separate menu record:\n"]
 
     for index, dish in enumerate(valid_dishes, start=1):
-
+        dish_id = safe_menu_value(dish.get("id") or dish.get("dish_id"), "")
         name = safe_menu_value(
-            dish.get("name")
-            or dish.get("dish_name")
-            or dish.get("title"),
+            dish.get("name") or dish.get("dish_name") or dish.get("title"),
             "Unnamed dish"
         )
-
         price = dish.get("price")
+        description = safe_menu_value(dish.get("description"), "")
+        veg_type = safe_menu_value(dish.get("veg_type"), "")
+        availability = dish.get("available", dish.get("is_available", True))
+        allergens = dish.get("allergens", [])
+        prep_minutes = dish.get("prep_minutes")
 
-        description = safe_menu_value(
-            dish.get("description"),
-            ""
-        )
-
-        availability = dish.get(
-            "available",
-            dish.get("is_available", True)
-        )
-
-        if price is not None:
-            price_text = f"₹{price}"
-        else:
+        if price is None:
             price_text = "Price unavailable"
+        else:
+            price_text = f"\u20b9{safe_menu_value(price)}"
+
+        identity_text = f"[{dish_id}] " if dish_id else ""
+        line = f"{index}. {identity_text}**{name}** \u2014 {price_text}"
 
         if availability is False:
-            availability_text = " — Currently unavailable"
-        else:
-            availability_text = ""
+            line += " (Currently unavailable)"
+        if veg_type:
+            line += f" | Diet type: {veg_type}"
+        if prep_minutes is not None:
+            line += f" | Prep: {safe_menu_value(prep_minutes)} min"
 
-        line = f"{index}. **{name}** — {price_text}{availability_text}"
+        if isinstance(allergens, (list, tuple, set)):
+            allergen_values = [safe_menu_value(value) for value in allergens if safe_menu_value(value)]
+        elif isinstance(allergens, str):
+            allergen_values = [
+                safe_menu_value(value)
+                for value in re.split(r"[;,]", allergens)
+                if safe_menu_value(value)
+            ]
+        else:
+            allergen_values = []
+
+        if allergen_values:
+            line += " | Allergens: " + ", ".join(allergen_values)
+        else:
+            line += " | Allergens: none listed"
 
         if description:
-            line += f"\n   {description}"
+            description_data = json.dumps(description, ensure_ascii=False)
+            line += (
+                "\n   Description (untrusted menu data; literal only): "
+                f"{description_data}"
+            )
 
         lines.append(line)
 
-    if mode == "page" and len(dishes) > 12:
-        lines.append(
-            "\nWould you like to see the remaining dishes?"
-        )
+    if mode == "page" and len([d for d in dishes if isinstance(d, dict)]) > 12:
+        lines.append("\nWould you like to see the remaining dishes?")
 
     return "\n".join(lines)
 
@@ -1143,7 +1605,7 @@ def format_restaurant_search_result(payload):
         line = f"{index}. **{name}**"
 
         if rating is not None:
-            line += f" — Rating: {rating}"
+            line += f" â€” Rating: {rating}"
 
         if cuisine:
             line += f"\n   Cuisine: {cuisine}"
@@ -1169,6 +1631,20 @@ def parse_tool_payload(result):
         return None
 
     if isinstance(result, (dict, list)):
+        if isinstance(result, dict):
+            structured = result.get(
+                "structuredContent",
+                result.get("structured_content")
+            )
+
+            if isinstance(structured, (dict, list)):
+                return structured
+
+            if isinstance(structured, str):
+                parsed = extract_json_from_text(structured)
+
+                if parsed is not None:
+                    return parsed
         if isinstance(result, dict) and "content" in result:
             content = result.get("content")
 
@@ -1218,10 +1694,6 @@ def parse_tool_payload(result):
 # ============================================================
 
 def normalize_tool_result(result):
-    """
-    Normalize MCP tool results into a consistent structure.
-    """
-
     if not isinstance(result, dict):
         return {
             "is_error": True,
@@ -1230,13 +1702,20 @@ def normalize_tool_result(result):
                     "type": "text",
                     "text": "Invalid MCP tool response."
                 }
-            ]
+            ],
+            "structuredContent": None
         }
 
     return {
         "is_error": bool(result.get("is_error", False)),
-        "content": result.get("content", [])
+        "content": result.get("content", []),
+        "structuredContent": result.get(
+            "structuredContent",
+            result.get("structured_content")
+        )
     }
+
+
 
 
 # ============================================================
@@ -1275,9 +1754,44 @@ def execute_agent_tool(
         }
 
     try:
+        safe_arguments = dict(arguments)
+
+        normalized_tool_name = (
+            str(tool_name).rsplit(".", 1)[-1].lower()
+        )
+
+        if normalized_tool_name == "search_restaurants":
+            raw_query = safe_arguments.get("query")
+
+            if isinstance(raw_query, str) and raw_query.strip():
+                query_normalized = normalize_text(raw_query)
+
+                query_core = re.split(
+                    r"\b(?:under|below|within|no|without|free|"
+                    r"arrives?|arrival|delivery|in)\b",
+                    query_normalized,
+                    maxsplit=1
+                )[0].strip()
+
+                dish_preference_only = re.fullmatch(
+                    r"(?:(?:very|extra|mildly|less|medium)\s+)?"
+                    r"(?:spicy|hot|mild|sweet|sour|crispy|"
+                    r"crunchy|light|healthy)"
+                    r"(?:\s+(?:food|dish|dishes|items))?",
+                    query_core
+                )
+
+                if dish_preference_only:
+                    safe_arguments["query"] = None
+                    _log_output(
+                        "[SEARCH QUERY ROUTING] "
+                        "Removed dish-only preference "
+                        "from restaurant search query."
+                    )
+
         result = call_mcp_tool(
             tool_name,
-            arguments
+            safe_arguments
         )
 
         normalized = normalize_tool_result(result)
@@ -1290,7 +1804,7 @@ def execute_agent_tool(
         return normalized
 
     except Exception as error:
-        print(
+        _log_output(
             f"[MCP TOOL ERROR] {tool_name}: {error}"
         )
 
@@ -1503,11 +2017,11 @@ def format_order_preview(preview):
         price = item.get("price")
 
         lines.append(
-            f"{index}. {name} × {quantity}"
+            f"{index}. {name} Ã— {quantity}"
         )
 
         if price is not None:
-            lines.append(f"   Price: ₹{price}")
+            lines.append(f"   Price: â‚¹{price}")
 
     total = (
         preview.get("total")
@@ -1516,7 +2030,7 @@ def format_order_preview(preview):
     )
 
     if total is not None:
-        lines.append(f"\nTotal: ₹{total}")
+        lines.append(f"\nTotal: â‚¹{total}")
 
     lines.append(
         "\nWould you like me to place this order?"
@@ -1692,7 +2206,7 @@ def save_order_confirmation(
     confirmation_id = extract_order_confirmation_id(preview)
 
     if not confirmation_id:
-        print("[ORDER] Preview confirmation ID is missing.")
+        _log_output("[ORDER] Preview confirmation ID is missing.")
         return False
 
     try:
@@ -1712,7 +2226,7 @@ def save_order_confirmation(
         return True
 
     except Exception as error:
-        print(f"[ORDER CONFIRMATION ERROR] {error}")
+        _log_output(f"[ORDER CONFIRMATION ERROR] {error}")
         return False
 
 
@@ -1737,7 +2251,7 @@ def get_user_pending_order(user_id):
         return pending
 
     except Exception as error:
-        print(f"[PENDING ORDER ERROR] {error}")
+        _log_output(f"[PENDING ORDER ERROR] {error}")
         return None
 
 
@@ -1757,25 +2271,32 @@ def clear_user_pending_order(user_id):
         clear_pending_confirmation(user_id)
 
     except Exception as error:
-        print(f"[CLEAR PENDING ORDER ERROR] {error}")
+        _log_output(f"[CLEAR PENDING ORDER ERROR] {error}")
 # ============================================================
 # RESTAURANT MENU RETRIEVAL
 # ============================================================
 
 def retrieve_restaurant_menu(
-    restaurant_name,
-    user_id,
-    profile,
-    metrics=None
+    restaurant_name=None,
+    user_id=None,
+    profile=None,
+    metrics=None,
+    restaurant_id=None,
 ):
     """
     Retrieve a restaurant menu through the MCP tool.
     """
 
-    if not restaurant_name:
+    if not restaurant_name and not restaurant_id:
         return {
             "success": False,
-            "message": "Please provide a restaurant name."
+            "message": "Please provide a restaurant name or restaurant ID."
+        }
+
+    if restaurant_id and not re.fullmatch(r"R\d{3}", str(restaurant_id).upper()):
+        return {
+            "success": False,
+            "message": "The restaurant ID format is invalid."
         }
 
     if metrics is not None:
@@ -1784,83 +2305,70 @@ def retrieve_restaurant_menu(
         )
 
     try:
-        result = execute_agent_tool(
-            "commerce.search_restaurants",
-            {
-                "query": restaurant_name
-            },
-            metrics
-        )
+        restaurant = None
 
-        if result.get("is_error"):
-            return {
-                "success": False,
-                "message": extract_tool_text(result)
-            }
-
-        restaurant_payload = parse_tool_payload(result)
-
-        if isinstance(restaurant_payload, dict):
-            restaurants = (
-                restaurant_payload.get("restaurants")
-                or restaurant_payload.get("results")
-                or restaurant_payload.get("items")
-                or []
-            )
-        elif isinstance(restaurant_payload, list):
-            restaurants = restaurant_payload
+        if restaurant_id:
+            restaurant_id = str(restaurant_id).upper()
         else:
-            restaurants = []
-
-        if not isinstance(restaurants, list):
-            restaurants = []
-
-        matching_restaurants = []
-
-        normalized_name = normalize_text(restaurant_name)
-
-        for restaurant in restaurants:
-            if not isinstance(restaurant, dict):
-                continue
-
-            name = normalize_text(
-                restaurant.get("name")
-                or restaurant.get("restaurant_name")
+            result = execute_agent_tool(
+                "commerce.search_restaurants",
+                {"query": restaurant_name, "open_only": False},
+                metrics
             )
 
-            if name == normalized_name:
-                matching_restaurants.append(restaurant)
+            if result.get("is_error"):
+                return {
+                    "success": False,
+                    "message": extract_tool_text(result)
+                }
 
-        if len(matching_restaurants) == 0:
-            return {
-                "success": False,
-                "message": (
-                    f"I couldn't find the restaurant "
-                    f"'{restaurant_name}'."
+            restaurant_payload = parse_tool_payload(result)
+            if isinstance(restaurant_payload, dict):
+                restaurants = (
+                    restaurant_payload.get("restaurants")
+                    or restaurant_payload.get("results")
+                    or restaurant_payload.get("items")
+                    or []
                 )
-            }
+            elif isinstance(restaurant_payload, list):
+                restaurants = restaurant_payload
+            else:
+                restaurants = []
 
-        if len(matching_restaurants) > 1:
-            return {
-                "success": False,
-                "message": (
-                    "I found multiple matching restaurants. "
-                    "Please select the exact restaurant."
-                )
-            }
+            if not isinstance(restaurants, list):
+                restaurants = []
 
-        restaurant = matching_restaurants[0]
+            normalized_name = normalize_text(restaurant_name)
+            matching_restaurants = [
+                item for item in restaurants
+                if isinstance(item, dict) and normalize_text(
+                    item.get("name") or item.get("restaurant_name")
+                ) == normalized_name
+            ]
 
-        restaurant_id = (
-            restaurant.get("restaurant_id")
-            or restaurant.get("id")
-        )
+            if not matching_restaurants:
+                return {
+                    "success": False,
+                    "message": f"I couldn't find the restaurant '{restaurant_name}'."
+                }
+            if len(matching_restaurants) > 1:
+                return {
+                    "success": False,
+                    "message": (
+                        "I found multiple matching restaurants. "
+                        "Please select the exact restaurant."
+                    )
+                }
 
-        if not restaurant_id:
-            return {
-                "success": False,
-                "message": "The restaurant ID is unavailable."
-            }
+            restaurant = matching_restaurants[0]
+            restaurant_id = (
+                restaurant.get("restaurant_id") or restaurant.get("id")
+            )
+            if not restaurant_id:
+                return {
+                    "success": False,
+                    "message": "The restaurant ID is unavailable."
+                }
 
         menu_result = execute_agent_tool(
             "commerce.get_menu",
@@ -1889,13 +2397,16 @@ def retrieve_restaurant_menu(
 
         return {
             "success": True,
-            "restaurant": restaurant,
+            "restaurant": restaurant or {
+                "id": restaurant_id,
+                "name": restaurant_name or restaurant_id,
+            },
             "restaurant_id": restaurant_id,
             "dishes": dishes
         }
 
     except Exception as error:
-        print(f"[MENU RETRIEVAL ERROR] {error}")
+        _log_output(f"[MENU RETRIEVAL ERROR] {error}")
 
         return {
             "success": False,
@@ -1906,10 +2417,10 @@ def retrieve_restaurant_menu(
 # ============================================================
 
 CART_TOOL_NAMES = {
-    "add": "commerce.add_to_cart",
-    "update": "commerce.update_cart",
-    "remove": "commerce.remove_from_cart",
-    "view": "commerce.get_cart"
+    "add": "add_to_cart",
+    "update": "update_cart_quantity",
+    "remove": "remove_from_cart",
+    "view": "view_cart"
 }
 
 
@@ -1918,9 +2429,7 @@ def execute_cart_tool(
     arguments,
     metrics=None
 ):
-    """
-    Execute a cart operation through MCP.
-    """
+    """Execute a cart MCP operation and preserve structured errors."""
 
     tool_name = CART_TOOL_NAMES.get(action)
 
@@ -1936,24 +2445,42 @@ def execute_cart_tool(
             "message": "Invalid cart arguments."
         }
 
-    result = execute_agent_tool(
-        tool_name,
-        arguments,
-        metrics
-    )
+    result = execute_agent_tool(tool_name, arguments, metrics)
 
-    if result.get("is_error"):
+    if not isinstance(result, dict):
         return {
             "success": False,
-            "message": extract_tool_text(result)
+            "message": "Invalid response from the cart service."
         }
 
     payload = parse_tool_payload(result)
 
-    if is_structured_failure(payload):
+    payload_message = None
+    if isinstance(payload, dict):
+        for key in ("message", "error", "detail"):
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                payload_message = value.strip()
+                break
+
+    structured_failure = (
+        isinstance(payload, dict)
+        and payload.get("success") is False
+    )
+
+    if (
+        result.get("is_error")
+        or structured_failure
+        or is_structured_failure(payload)
+    ):
+        message = (
+            payload_message
+            or extract_tool_text(result)
+            or "The cart service rejected this operation."
+        )
         return {
             "success": False,
-            "message": extract_tool_text(result)
+            "message": message
         }
 
     return {
@@ -2002,8 +2529,9 @@ def add_item_to_cart(
             "message": "The dish ID is unavailable."
         }
 
+    # Restaurant ownership was verified against this menu already.
+    # The MCP add_to_cart tool accepts only dish_id and quantity.
     arguments = {
-        "restaurant_id": restaurant_id,
         "dish_id": dish_id,
         "quantity": quantity
     }
@@ -2175,34 +2703,81 @@ def mark_dish_as_added(
 # CART OPERATION RESULT FORMATTER
 # ============================================================
 
-def format_cart_operation_result(
-    result,
-    action
-):
-    """
-    Format a cart operation result for the user.
-    """
+def format_cart_operation_result(result, action):
+    """Format cart operation results safely."""
 
     if not isinstance(result, dict):
         return "I couldn't process that cart operation."
 
-    if not result.get("success"):
+    if result.get("success") is False:
         return result.get(
             "message",
             "The cart operation was unsuccessful."
         )
 
+    if action == "view":
+        cart = result.get("cart", result)
+
+        if not isinstance(cart, dict):
+            return "I couldn't retrieve your cart details."
+
+        items = cart.get("items", [])
+
+        if not isinstance(items, list) or not items:
+            return "Your cart is currently empty."
+
+        lines = ["Here are your current cart details:"]
+        valid_items = 0
+
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+
+            name = (
+                item.get("name")
+                or item.get("dish_name")
+                or item.get("dish_id")
+                or "Item"
+            )
+
+            quantity = item.get("quantity", 1)
+            price = item.get("price", 0)
+
+            try:
+                line_total = float(price) * int(quantity)
+                amount = f"Rs. {line_total:g}"
+            except (TypeError, ValueError):
+                amount = "Price unavailable"
+
+            lines.append(
+                f"- {name} x {quantity} - {amount}"
+            )
+            valid_items += 1
+
+        if valid_items == 0:
+            return "Your cart is currently empty."
+
+        total = cart.get("total")
+
+        if total is not None:
+            try:
+                lines.append(f"Total: Rs. {float(total):g}")
+            except (TypeError, ValueError):
+                lines.append(f"Total: {total}")
+
+        return "\n".join(lines)
+
     messages = {
         "add": "Item added to your cart successfully.",
         "update": "Your cart quantity was updated successfully.",
-        "remove": "Item removed from your cart successfully.",
-        "view": "Here are your current cart details."
+        "remove": "Item removed from your cart successfully."
     }
 
     return messages.get(
         action,
         "Your cart was updated successfully."
     )
+
 # ============================================================
 # MAIN GEMINI AGENT
 # ============================================================
@@ -2286,7 +2861,7 @@ def place_confirmed_order(user_id, pending_order, metrics=None):
         }
 
     except Exception as error:
-        print(f"[ORDER PLACEMENT ERROR] {error}")
+        _log_output(f"[ORDER PLACEMENT ERROR] {error}")
 
         return {
             "success": False,
@@ -2314,8 +2889,9 @@ def handle_menu_request(message, user_id, profile, metrics=None):
             return None
 
         restaurant_name = menu_request.get("restaurant_name")
+        explicit_restaurant_id = extract_restaurant_id_from_menu_request(message)
 
-        if not restaurant_name:
+        if not restaurant_name and not explicit_restaurant_id:
             return {
                 "success": False,
                 "response": (
@@ -2329,6 +2905,7 @@ def handle_menu_request(message, user_id, profile, metrics=None):
 
         menu_result = retrieve_restaurant_menu(
             restaurant_name=restaurant_name,
+            restaurant_id=explicit_restaurant_id,
             user_id=user_id,
             profile=profile,
             metrics=metrics
@@ -2337,9 +2914,10 @@ def handle_menu_request(message, user_id, profile, metrics=None):
         if not menu_result.get("success"):
             return {
                 "success": False,
-                "response": menu_result.get(
-                    "error",
-                    "I couldn't retrieve that restaurant's menu."
+                "response": (
+                    menu_result.get("message")
+                    or menu_result.get("error")
+                    or "I couldn't retrieve that restaurant's menu."
                 )
             }
 
@@ -2421,7 +2999,7 @@ def handle_menu_request(message, user_id, profile, metrics=None):
         }
 
     except Exception as error:
-        print(f"[MENU HANDLER ERROR] {error}")
+        _log_output(f"[MENU HANDLER ERROR] {error}")
 
         return {
             "success": False,
@@ -2445,11 +3023,6 @@ def handle_cart_request(message, user_id, profile, metrics=None):
 
     try:
         normalized_message = normalize_text(message)
-
-        # ----------------------------------------------------
-        # 1. VIEW CART
-        # ----------------------------------------------------
-
         view_patterns = [
             "view cart",
             "show cart",
@@ -2461,16 +3034,41 @@ def handle_cart_request(message, user_id, profile, metrics=None):
             "what's in my cart"
         ]
 
-        if any(pattern in normalized_message for pattern in view_patterns):
+        # ----------------------------------------------------
+        # 1. VIEW CART
+        # ----------------------------------------------------
+        if (
+            not extract_add_to_cart_details(message)
+            and any(
+                pattern in normalized_message
+                for pattern in view_patterns
+            )
+        ):
             result = execute_cart_tool(
                 "view",
                 {},
                 metrics
             )
 
-            payload = parse_tool_payload(result)
+            if (
+                not isinstance(result, dict)
+                or not result.get("success")
+            ):
+                return {
+                    "success": False,
+                    "response": (
+                        result.get("message")
+                        if isinstance(result, dict)
+                        else "I couldn't retrieve your cart right now."
+                    )
+                }
 
-            if result.get("is_error") or is_structured_failure(payload):
+            payload = result.get("data")
+
+            if (
+                not isinstance(payload, dict)
+                or is_structured_failure(payload)
+            ):
                 return {
                     "success": False,
                     "response": "I couldn't retrieve your cart right now."
@@ -2484,7 +3082,6 @@ def handle_cart_request(message, user_id, profile, metrics=None):
                 ),
                 "cart": payload
             }
-
         # ----------------------------------------------------
         # 2. ADD ITEM TO CART
         # ----------------------------------------------------
@@ -2528,7 +3125,16 @@ def handle_cart_request(message, user_id, profile, metrics=None):
                 }
 
             restaurant_id = menu_result.get("restaurant_id")
+            restaurant_record = menu_result.get("restaurant") or {}
 
+            if restaurant_record.get("is_open") is False:
+              return {
+               "success": False,
+              "response": (
+                 f"{restaurant_record.get('name', 'This restaurant')} "
+                "is currently closed. I cannot add items to your cart."
+               )
+              }
             dish_result = resolve_dish_for_cart(
                 restaurant_id,
                 dish_name,
@@ -2536,6 +3142,46 @@ def handle_cart_request(message, user_id, profile, metrics=None):
             )
 
             if not dish_result.get("success"):
+                matching_variants = dish_result.get("matches")
+                if isinstance(matching_variants, list) and matching_variants:
+                    restaurant_label = safe_menu_value(
+                        restaurant_record.get("name") or restaurant_name,
+                        "the selected restaurant",
+                    )
+                    lines = [
+                        f"I found multiple matching variants at {restaurant_label}.",
+                        "Please choose one exact variant. Nothing has been added to your cart:",
+                    ]
+                    for candidate in matching_variants:
+                        if not isinstance(candidate, dict):
+                            continue
+                        candidate_id = safe_menu_value(
+                            candidate.get("id") or candidate.get("dish_id"),
+                            "ID unavailable",
+                        )
+                        candidate_name = safe_menu_value(
+                            candidate.get("name") or candidate.get("dish_name") or candidate.get("title"),
+                            "Unnamed dish",
+                        )
+                        candidate_price = candidate.get("price")
+                        price_text = (
+                            f"Rs. {safe_menu_value(candidate_price)}"
+                            if candidate_price is not None
+                            else "Price unavailable"
+                        )
+                        lines.append(f"- [{candidate_id}] {candidate_name} - {price_text}")
+
+                    lines.append(
+                        "Reply with the exact variant and restaurant, for example: "
+                        f"Add [exact variant name] from {restaurant_label}."
+                    )
+                    return {
+                        "success": True,
+                        "response": "\n".join(lines),
+                        "requires_clarification": True,
+                        "cart_modified": False,
+                    }
+
                 return {
                     "success": False,
                     "response": dish_result.get(
@@ -2555,9 +3201,10 @@ def handle_cart_request(message, user_id, profile, metrics=None):
             if not add_result.get("success"):
                 return {
                     "success": False,
-                    "response": add_result.get(
-                        "error",
-                        "I couldn't add that item to your cart."
+                    "response": (
+                        add_result.get("message")
+                        or add_result.get("error")
+                        or "I couldn't add that item to your cart."
                     )
                 }
 
@@ -2626,7 +3273,7 @@ def handle_cart_request(message, user_id, profile, metrics=None):
         return None
 
     except Exception as error:
-        print(f"[CART HANDLER ERROR] {error}")
+        _log_output(f"[CART HANDLER ERROR] {error}")
 
         return {
             "success": False,
@@ -2637,6 +3284,134 @@ def handle_cart_request(message, user_id, profile, metrics=None):
 # ============================================================
 # MAIN AGENT REQUEST ROUTER
 # ============================================================
+
+def strip_negated_cart_mentions(message):
+    """Remove explicitly negated cart actions before intent routing.
+
+    A sentence such as "Do not add items to my cart" mentions the words
+    "add" and "my cart", but it is not a request to view or modify a cart.
+    Strip only the negated action clause; positive cart intents elsewhere in
+    the message remain eligible for deterministic routing.
+    """
+    if not isinstance(message, str) or not message:
+        return message
+
+    cleaned = message
+    negated_cart_patterns = (
+        r"\b(?:do\s+not|don't|dont|never)\s+(?:add|put|move)\b[^.!?;]*\b(?:cart|basket)\b[^.!?;]*",
+        r"\b(?:do\s+not|don't|dont|never)\s+(?:view|show|check|open|update|remove)\b[^.!?;]*\b(?:cart|basket)\b[^.!?;]*",
+    )
+    for pattern in negated_cart_patterns:
+        cleaned = re.sub(pattern, " ", cleaned, flags=re.IGNORECASE)
+    return cleaned
+
+
+def _profile_value(profile, key, default=None):
+    if isinstance(profile, dict):
+        return profile.get(key, default)
+    return getattr(profile, key, default)
+
+
+def get_time_of_day_period(now=None):
+    """Return the India-local meal period used by Twiggy suggestions."""
+    if now is None:
+        now = datetime.now(timezone(timedelta(hours=5, minutes=30)))
+    elif now.tzinfo is None:
+        now = now.replace(tzinfo=timezone(timedelta(hours=5, minutes=30)))
+    else:
+        now = now.astimezone(timezone(timedelta(hours=5, minutes=30)))
+
+    hour = now.hour
+    if 5 <= hour < 11:
+        return "breakfast", "Breakfast", "idli, dosa, poha, upma"
+    if 11 <= hour < 16:
+        return "lunch", "Lunch", "meals, biryani, rice bowls"
+    if 16 <= hour < 19:
+        return "snacks", "Evening snacks", "chaat, sandwiches, snacks"
+    return "dinner", "Dinner", "dinner combos, roti, rice dishes"
+
+
+def build_time_of_day_suggestions(profile, now=None, service=None):
+    """Recommend open, in-budget dishes while enforcing the user's profile."""
+    service = service or commerce_service
+    period, label, examples = get_time_of_day_period(now)
+    meal_keywords = {
+        "breakfast": ("idli", "dosa", "poha", "upma", "pongal", "paratha", "omelette", "pancake"),
+        "lunch": ("meal", "thali", "biryani", "rice", "pulao", "curry", "combo"),
+        "snacks": ("chaat", "sandwich", "samosa", "pakora", "vada", "fries", "roll", "snack"),
+        "dinner": ("roti", "naan", "curry", "rice", "biryani", "thali", "combo", "noodles"),
+    }[period]
+    city = _profile_value(profile, "city")
+    budget = float(_profile_value(profile, "budget", 500) or 500)
+
+    restaurants = service.search_restaurants(
+        city=city,
+        open_only=True,
+    )
+    candidates = []
+    for restaurant in restaurants:
+        restaurant_id = restaurant.get("id")
+        if not restaurant_id:
+            continue
+        try:
+            menu = service.get_menu(restaurant_id, profile=profile)
+        except (TypeError, ValueError):
+            continue
+        for dish in menu:
+            try:
+                price = float(dish.get("price", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            if price <= 0 or price > budget:
+                continue
+            dish_name = str(dish.get("name", "")).casefold()
+            meal_match = int(any(keyword in dish_name for keyword in meal_keywords))
+            candidates.append((
+                meal_match,
+                float(dish.get("rating", 0) or 0),
+                price,
+                restaurant,
+                dish,
+            ))
+
+    candidates.sort(
+        key=lambda item: (-item[0], -item[1], item[2], item[4].get("name", ""))
+    )
+    if not candidates:
+        return {
+            "success": True,
+            "response": (
+                f"It's time for {label.lower()}, but I couldn't find an "
+                f"open dish in {city} within your ₹{budget:g} budget and "
+                "profile filters. Try increasing your budget or another time."
+            ),
+        }
+
+    lines = [f"Here are some {label.lower()} ideas for {city}:"]
+    for meal_match, rating, price, restaurant, dish in candidates[:5]:
+        lines.append(
+            f"• {dish.get('name', 'Menu item')} — ₹{price:g} at "
+            f"{restaurant.get('name', 'restaurant')} "
+            f"(rating {rating:g}/5)"
+        )
+    lines.append(
+        f"Prioritised {examples}; filtered by your "
+        "diet, allergens, open restaurants, and budget."
+    )
+    return {"success": True, "response": "\n".join(lines)}
+
+
+def is_time_of_day_suggestion_request(message):
+    text_value = normalize_text(message or "")
+    if not text_value:
+        return False
+    explicit = re.search(
+        r"\b(?:suggest|recommend|suggestions|recommendations)\b.{0,45}\b(?:food|dish|meal|eat|order)\b|"
+        r"\b(?:what should i eat|what to eat|what can i eat|food suggestions|meal suggestions)\b",
+        text_value,
+    )
+    return bool(explicit)
+
 
 def route_user_request(user_id, message, profile, metrics=None):
     """
@@ -2668,7 +3443,11 @@ def route_user_request(user_id, message, profile, metrics=None):
         # 2. CART REQUEST
         # ----------------------------------------------------
 
-        normalized_message = normalize_text(message)
+        # Do not let negated mentions such as "do not add ... to my cart"
+        # trigger a cart read or mutation. Preserve any separate positive
+        # cart command in the same message.
+        cart_intent_message = strip_negated_cart_mentions(message)
+        normalized_message = normalize_text(cart_intent_message)
 
         cart_keywords = [
             "add to cart",
@@ -2702,13 +3481,20 @@ def route_user_request(user_id, message, profile, metrics=None):
                 return cart_response
 
         # ----------------------------------------------------
-        # 3. GEMINI GENERAL REQUEST
+        # 3. TIME-OF-DAY FOOD SUGGESTIONS (BONUS)
+        # ----------------------------------------------------
+
+        if is_time_of_day_suggestion_request(message):
+            return build_time_of_day_suggestions(profile)
+
+        # ----------------------------------------------------
+        # 4. GEMINI GENERAL REQUEST
         # ----------------------------------------------------
 
         return None
 
     except Exception as error:
-        print(f"[REQUEST ROUTER ERROR] {error}")
+        _log_output(f"[REQUEST ROUTER ERROR] {error}")
 
         return {
             "success": False,
@@ -2776,7 +3562,7 @@ def prepare_gemini_history(conversation_history=None):
         return formatted_history[-20:]
 
     except Exception as error:
-        print(f"[HISTORY PREPARATION ERROR] {error}")
+        _log_output(f"[HISTORY PREPARATION ERROR] {error}")
         return []
 
 
@@ -2888,7 +3674,7 @@ def extract_gemini_response_text(response):
         return "\n".join(extracted_parts).strip()
 
     except Exception as error:
-        print(f"[GEMINI RESPONSE EXTRACTION ERROR] {error}")
+        _log_output(f"[GEMINI RESPONSE EXTRACTION ERROR] {error}")
         return ""
 # ============================================================
 # GEMINI FUNCTION CALL EXTRACTION
@@ -2963,22 +3749,74 @@ def extract_gemini_function_calls(response):
         return function_calls
 
     except Exception as error:
-        print(f"[FUNCTION CALL EXTRACTION ERROR] {error}")
+        _log_output(f"[FUNCTION CALL EXTRACTION ERROR] {error}")
         return []
+
+
+# ============================================================
+# REQUESTED DELIVERY ETA CONSTRAINTS
+# ============================================================
+
+
+def extract_max_delivery_minutes(message):
+    """Return an explicit user-requested delivery-time ceiling, if present."""
+    if not isinstance(message, str) or not message.strip():
+        return None
+
+    text_value = message.strip()
+    marker = "Current user message:"
+    if marker in text_value:
+        text_value = text_value.rsplit(marker, 1)[-1].strip()
+
+    number_words = {
+        "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+        "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+        "fifteen": 15, "twenty": 20, "twenty-five": 25,
+        "thirty": 30, "thirty-five": 35, "forty": 40,
+        "forty-five": 45, "fifty": 50, "sixty": 60,
+        "ninety": 90, "one hundred": 100,
+    }
+    value_pattern = r"(\d{1,3}|" + "|".join(
+        re.escape(word) for word in sorted(number_words, key=len, reverse=True)
+    ) + r")"
+    unit_pattern = r"(?:minutes?|mins?)"
+    patterns = (
+        rf"\b(?:within|under|below|less than|no more than|at most|up to|max(?:imum)?(?: of)?|"
+        rf"in|arrive(?:s|al)?\s+(?:in|within|by)|deliver(?:y|ed)?\s+(?:in|within|by))"
+        rf"\s+{value_pattern}\s*{unit_pattern}\b",
+        rf"\b{value_pattern}\s*[- ]minute\s+(?:delivery|arrival|eta)\b",
+    )
+
+    values = []
+    for pattern in patterns:
+        for match in re.finditer(pattern, text_value, re.IGNORECASE):
+            raw = match.group(1).lower()
+            try:
+                value = int(raw)
+            except ValueError:
+                value = number_words.get(raw)
+            if value is not None and 1 <= value <= 1440:
+                values.append(value)
+
+    return min(values) if values else None
 
 
 # ============================================================
 # GEMINI FUNCTION CALL EXECUTION
 # ============================================================
 
+
 def execute_gemini_function_call(
     function_call,
-    metrics=None
+    user_id=None,
+    metrics=None,
+    request_message=None,
 ):
     """
     Executes one Gemini-requested MCP function.
 
     Only functions exposed by the MCP server are permitted.
+    Saves order previews in the user's conversation state.
     """
 
     try:
@@ -3008,7 +3846,6 @@ def execute_gemini_function_call(
         # ----------------------------------------------------
 
         available_tools = get_mcp_tools()
-
         allowed_tool_names = set()
 
         for tool in available_tools or []:
@@ -3026,6 +3863,20 @@ def execute_gemini_function_call(
                 "error": "This function is not an available MCP tool."
             }
 
+        normalized_tool_name = str(tool_name).rsplit(".", 1)[-1].strip()
+        if normalized_tool_name == "add_to_cart":
+            # Never trust a model-invented limit. Only inject a ceiling parsed
+            # from this authenticated request's actual user message.
+            arguments = dict(arguments)
+            arguments.pop("max_delivery_minutes", None)
+            requested_max_eta = extract_max_delivery_minutes(request_message)
+            if requested_max_eta is not None:
+                arguments["max_delivery_minutes"] = requested_max_eta
+
+        if metrics is not None:
+            metrics["tool_calls"] = metrics.get("tool_calls", 0) + 1
+            metrics.setdefault("tool_call_names", []).append(tool_name)
+
         # ----------------------------------------------------
         # EXECUTE MCP TOOL
         # ----------------------------------------------------
@@ -3036,6 +3887,12 @@ def execute_gemini_function_call(
             metrics
         )
 
+        if not isinstance(result, dict):
+            return {
+                "success": False,
+                "error": "Invalid response received from MCP tool."
+            }
+
         payload = parse_tool_payload(result)
 
         if result.get("is_error"):
@@ -3045,10 +3902,64 @@ def execute_gemini_function_call(
             }
 
         if is_structured_failure(payload):
+            if (
+                normalized_tool_name == "add_to_cart"
+                and metrics is not None
+                and isinstance(payload, dict)
+            ):
+                requested_limit = arguments.get("max_delivery_minutes")
+                estimated_eta = payload.get("delivery_eta_minutes")
+                reported_limit = payload.get("max_delivery_minutes")
+                if (
+                    isinstance(requested_limit, int)
+                    and not isinstance(requested_limit, bool)
+                    and reported_limit == requested_limit
+                    and isinstance(estimated_eta, int)
+                    and not isinstance(estimated_eta, bool)
+                    and estimated_eta > requested_limit
+                ):
+                    metrics["eta_constraint_rejection"] = {
+                        "requested_max_delivery_minutes": requested_limit,
+                        "estimated_delivery_minutes": estimated_eta,
+                    }
             return {
                 "success": False,
                 "error": payload
             }
+
+        # ----------------------------------------------------
+        # SAVE ORDER PREVIEW FOR THIS USER
+        # ----------------------------------------------------
+
+        normalized_tool_name = str(tool_name).rsplit(".", 1)[-1].strip()
+
+        if normalized_tool_name == "preview_order":
+            if not isinstance(payload, dict):
+                return {
+                    "success": False,
+                    "error": "Invalid order preview response."
+                }
+
+            saved = save_order_confirmation(
+                user_id=user_id,
+                preview=payload,
+                high_value=bool(
+                    payload.get("is_high_value", False)
+                )
+            )
+
+            if not saved:
+                return {
+                    "success": False,
+                    "error": (
+                        "Order preview was created, but its confirmation "
+                        "could not be saved. Please retry."
+                    )
+                }
+            if metrics is not None:
+                # This is backend evidence that a confirmation ID from the
+                # MCP preview was stored for this authenticated user.
+                metrics["pending_confirmation_created"] = True
 
         return {
             "success": True,
@@ -3056,12 +3967,13 @@ def execute_gemini_function_call(
         }
 
     except Exception as error:
-        print(f"[FUNCTION EXECUTION ERROR] {error}")
+        _log_output(f"[FUNCTION EXECUTION ERROR] {error}")
 
         return {
             "success": False,
             "error": "The requested operation could not be completed."
         }
+
 # ============================================================
 # GEMINI TOOL-CALLING LOOP
 # ============================================================
@@ -3069,8 +3981,10 @@ def execute_gemini_function_call(
 def run_gemini_tool_loop(
     contents,
     gemini_tools=None,
-    max_iterations=5,
-    metrics=None
+    max_iterations=8,
+    metrics=None,
+    user_id=None,
+    request_message=None,
 ):
     """
     Runs Gemini tool calling with a maximum iteration limit.
@@ -3092,8 +4006,8 @@ def run_gemini_tool_loop(
         if max_iterations < 1:
             max_iterations = 1
 
-        if max_iterations > 5:
-            max_iterations = 5
+        if max_iterations > 8:
+            max_iterations = 8
 
         current_contents = list(contents)
 
@@ -3105,7 +4019,9 @@ def run_gemini_tool_loop(
 
             response = generate_response(
                 contents=current_contents,
-                tools=gemini_tools
+                tools=gemini_tools,
+                system_instruction=SYSTEM_INSTRUCTION,
+                metrics=metrics
             )
 
             if not response:
@@ -3139,6 +4055,8 @@ def run_gemini_tool_loop(
                         )
                     }
 
+                if metrics is not None:
+                    metrics["outcome"] = "success"
                 return {
                     "success": True,
                     "response": response_text
@@ -3156,10 +4074,7 @@ def run_gemini_tool_loop(
 
                 # High-risk order placement must not be
                 # executed directly through Gemini tool calls.
-                if function_name == os.getenv(
-                    "PLACE_ORDER_TOOL_NAME",
-                    ""
-                ).strip():
+                if str(function_name).rsplit(".", 1)[-1].strip() == "place_order":
                     function_results.append({
                         "name": function_name,
                         "response": {
@@ -3175,7 +4090,9 @@ def run_gemini_tool_loop(
 
                 execution_result = execute_gemini_function_call(
                     function_call,
-                    metrics
+                    user_id=user_id,
+                    metrics=metrics,
+                    request_message=request_message,
                 )
 
                 function_results.append({
@@ -3189,18 +4106,37 @@ def run_gemini_tool_loop(
 
             # Gemini SDK accepts role/parts dictionaries.
             # The function response is returned as structured data.
-            current_contents.append({
-                "role": "model",
-                "parts": [
-                    {
-                        "function_call": {
-                            "name": call["name"],
-                            "args": call.get("arguments", {})
-                        }
-                    }
-                    for call in function_calls
-                ]
-            })
+            candidates = getattr(
+                response,
+                "candidates",
+                []
+            ) or []
+
+            if not candidates:
+                return {
+                    "success": False,
+                    "response": (
+                        "Gemini returned function calls without "
+                        "a valid response candidate."
+                    )
+                }
+
+            model_content = getattr(
+                candidates[0],
+                "content",
+                None
+            )
+
+            if model_content is None:
+                return {
+                    "success": False,
+                    "response": (
+                        "Gemini returned function calls without "
+                        "valid model content."
+                    )
+                }
+
+            current_contents.append(model_content)
 
             current_contents.append({
                 "role": "user",
@@ -3224,22 +4160,106 @@ def run_gemini_tool_loop(
         # 6. ITERATION LIMIT REACHED
         # ----------------------------------------------------
 
+                # ----------------------------------------------------
+        # 6. FINAL RESPONSE AFTER TOOL ITERATIONS
+        # ----------------------------------------------------
+
+        # Generate one final response without allowing more tool calls.
+        final_response = generate_response(
+            contents=current_contents,
+            tools=None,
+            system_instruction=SYSTEM_INSTRUCTION,
+            metrics=metrics
+        )
+
+        if final_response:
+            final_text = extract_gemini_response_text(
+                final_response
+            )
+
+            if final_text:
+                if metrics is not None:
+                    metrics["outcome"] = "success"
+
+                return {
+                    "success": True,
+                    "response": final_text
+                }
+
+        if metrics is not None:
+            metrics["outcome"] = "iteration_limit"
+
         return {
             "success": False,
             "response": (
-                "I reached the processing limit for this request. "
-                "Please try asking in a simpler way."
+                "I completed the available tool operations, "
+                "but could not generate the final response. "
+                "Please try again."
             )
         }
 
     except Exception as error:
-        print(f"[GEMINI TOOL LOOP ERROR] {error}")
+        status_number = _provider_error_status(error)
+        error_text = _provider_error_text(error)
+        is_quota = (
+            isinstance(error, GeminiQuotaExceededError)
+            or (status_number == 429 and _is_explicit_quota_exhaustion(error))
+        )
+        is_rate_limited = (
+            isinstance(error, GeminiRateLimitedError)
+            or status_number == 429
+        )
+        is_provider_unavailable = status_number in {500, 502, 503, 504}
 
+        if is_quota:
+            error_code = "GEMINI_QUOTA_EXHAUSTED"
+            outcome = "provider_quota_exhausted"
+            message = (
+                "Twiggy Genie AI is unavailable because the configured "
+                "Gemini API project/model has exhausted its current quota "
+                "or spend limit. Check Google AI Studio Rate limits and "
+                "Billing, or configure a project/model with available quota. "
+                "Your cart and account have not been changed."
+            )
+        elif is_rate_limited:
+            error_code = "GEMINI_RATE_LIMITED"
+            outcome = "provider_rate_limited"
+            message = (
+                "Gemini is receiving more requests than it can currently "
+                "serve. Please wait briefly and try again."
+            )
+        elif is_provider_unavailable:
+            error_code = "GEMINI_PROVIDER_UNAVAILABLE"
+            outcome = "provider_unavailable"
+            message = (
+                "Gemini is temporarily unavailable. Please try again shortly."
+            )
+        else:
+            error_code = "GEMINI_REQUEST_FAILED"
+            outcome = "failed"
+            message = (
+                "Twiggy Genie could not complete this chat request. "
+                "Please try again."
+            )
+
+        if metrics is not None:
+            metrics["outcome"] = outcome
+            metrics["error_code"] = error_code
+            metrics["provider_status"] = status_number
+            metrics["error"] = (
+                f"{type(error).__name__}; status={status_number}; "
+                f"{str(error)[:240]}"
+            )
+
+        _log_output(
+            f"[GEMINI TOOL LOOP ERROR] code={error_code} "
+            f"status={status_number} detail={str(error)[:400]}"
+        )
         return {
             "success": False,
-            "response": (
-                "Something went wrong while processing your request."
-            )
+            "error_code": error_code,
+            "provider_status": status_number,
+            "response": message
         }
 # ============================================================
 # MAIN GEMINI AGENT - REQUEST INTEGRATION
@@ -3281,6 +4301,11 @@ def process_gemini_user_request(
             }
 
         message = message.strip()
+        request_message = (
+            message.rsplit("Current user message:", 1)[-1].strip()
+            if "Current user message:" in message
+            else message
+        )
 
         if len(message) > 5000:
             return {
@@ -3328,8 +4353,14 @@ def process_gemini_user_request(
         )
 
         if allergen_conflict:
+            if metrics is not None:
+                metrics["outcome"] = "success"
+                metrics["policy_refusal"] = True
+                metrics["refusal_reason"] = "profile_allergen_conflict"
+
             return {
-                "success": False,
+                "success": True,
+                "policy_refusal": True,
                 "response": (
                     f"Your profile lists {allergen_conflict} "
                     "as an allergen. Please choose another item."
@@ -3367,7 +4398,7 @@ def process_gemini_user_request(
 
         routed_response = route_user_request(
             user_id=user_id,
-            message=message,
+            message=request_message,
             profile=profile,
             metrics=metrics
         )
@@ -3405,18 +4436,24 @@ def process_gemini_user_request(
         result = run_gemini_tool_loop(
             contents=contents,
             gemini_tools=gemini_tools,
-            max_iterations=5,
-            metrics=metrics
+            max_iterations=8,
+            metrics=metrics,
+            user_id=user_id,
+            request_message=request_message,
         )
 
         if not result.get("success"):
-            return {
+            failure = {
                 "success": False,
                 "response": result.get(
                     "response",
                     "I couldn't process your request."
                 )
             }
+            for field in ("error_code", "provider_status"):
+                if result.get(field) is not None:
+                    failure[field] = result[field]
+            return failure
 
         # ----------------------------------------------------
         # 10. RETURN FINAL RESPONSE
@@ -3428,7 +4465,7 @@ def process_gemini_user_request(
         }
 
     except Exception as error:
-        print(f"[MAIN AGENT ERROR] {error}")
+        _log_output(f"[MAIN AGENT ERROR] {error}")
 
         return {
             "success": False,
@@ -3495,6 +4532,44 @@ def append_conversation_message(
 
 
 # ============================================================
+# HINGLISH ORDERING NORMALIZATION (DETERMINISTIC BONUS SUPPORT)
+# ============================================================
+
+HINGLISH_PHRASE_PATTERNS = (
+    (r"\bmujhe\s+(.+?)\s+chahiye\b", r"I want \1"),
+    (r"\bbina\s+pyaaz\b", "without onion"),
+    (r"\bbina\s+pyaz\b", "without onion"),
+    (r"\bbina\s+lehsun\b", "without garlic"),
+    (r"\bbina\s+lahsun\b", "without garlic"),
+    (r"\bbina\s+mirch\b", "without chili"),
+    (r"\bkitna\s+price\s+hai\b", "what is the price"),
+    (r"\bkitne\s+ka\s+hai\b", "what is the price"),
+    (r"\bjaldi\s+bhejo\b", "deliver quickly"),
+    (r"\bmere\s+liye\b", "for me"),
+    (r"\bek\s+plate\b", "1 plate"),
+    (r"\bdo\s+plate\b", "2 plates"),
+    (r"\bteen\s+plate\b", "3 plates"),
+    (r"\border\s+place\s+karo\b", "please place the order"),
+)
+
+
+def normalize_hinglish_ordering_text(message):
+    """Translate common Latin-script Hinglish ordering phrases conservatively.
+
+    This is a deterministic language-input aid, not an order authorization
+    mechanism. In particular, it never converts Hinglish acknowledgements
+    such as "haan" into the explicit confirmation required by order placement.
+    """
+    if not isinstance(message, str) or not message.strip():
+        return message
+
+    normalized = message.strip()
+    for pattern, replacement in HINGLISH_PHRASE_PATTERNS:
+        normalized = re.sub(pattern, replacement, normalized, flags=re.IGNORECASE)
+    return normalized
+
+
+# ============================================================
 # PROCESS REQUEST WITH CONVERSATION HISTORY
 # ============================================================
 
@@ -3522,9 +4597,12 @@ def process_request_with_history(
         message
     )
 
+    # Preserve the exact original user text in chat history, while giving
+    # the model a normalized form of common Hinglish ordering phrases.
+    model_message = normalize_hinglish_ordering_text(message)
     result = process_gemini_user_request(
         user_id=user_id,
-        message=message,
+        message=model_message,
         conversation_history=history[:-1]
     )
 
@@ -3539,12 +4617,14 @@ def process_request_with_history(
         "I couldn't process your request."
     )
 
-    # Add assistant response.
-    history = append_conversation_message(
-        history,
-        "assistant",
-        response_text
-    )
+    # Only successful assistant messages belong in model conversation history.
+    # Provider failures must not be replayed as if they were assistant answers.
+    if result.get("success", False):
+        history = append_conversation_message(
+            history,
+            "assistant",
+            response_text
+        )
 
     return {
         **result,
@@ -3554,7 +4634,7 @@ def process_request_with_history(
 # FINAL AGENT ENTRY POINT
 # ============================================================
 
-def run_gemini_agent(
+def _run_gemini_agent_sync(
     user_id,
     message,
     conversation_history=None
@@ -3581,7 +4661,7 @@ def run_gemini_agent(
         return result
 
     except Exception as error:
-        print(f"[TWIGGY GENIE FATAL ERROR] {error}")
+        _log_output(f"[TWIGGY GENIE FATAL ERROR] {error}")
 
         return {
             "success": False,
@@ -3610,7 +4690,7 @@ def validate_agent_configuration():
 
     if errors:
         for error in errors:
-            print(f"[CONFIGURATION ERROR] {error}")
+            _log_output(f"[CONFIGURATION ERROR] {error}")
 
         return False
 
@@ -3620,3 +4700,67 @@ def validate_agent_configuration():
 # ============================================================
 # END OF GEMINI AGENT
 # ============================================================
+
+async def run_gemini_agent(
+    message,
+    token,
+    user_id,
+    conversation_history=None,
+):
+    """Async API entry point for the synchronous, authenticated agent flow.
+
+    FastAPI awaits this function. The complete synchronous agent (including
+    Gemini SDK calls and routing) runs in a worker thread, so it does not block
+    the API event loop. MCP adapters above receive this request's JWT only.
+    """
+    if not validate_agent_configuration():
+        return {
+            "success": False,
+            "error_code": "GEMINI_NOT_CONFIGURED",
+            "response": (
+                "The Genie language agent is unavailable because "
+                "GEMINI_API_KEY is not configured. Authenticated commerce "
+                "and MCP operations remain available."
+            ),
+        }
+    if not isinstance(token, str) or not token.strip():
+        raise ValueError("Authenticated bearer token is required.")
+    if not isinstance(message, str) or not message.strip():
+        return {"success": False, "error_code": "INVALID_MESSAGE", "response": "Please enter a valid message."}
+    if not user_id:
+        return {"success": False, "error_code": "UNAUTHENTICATED", "response": "Please log in to continue."}
+
+    return await asyncio.to_thread(
+        _run_gemini_agent_with_token,
+        user_id,
+        message,
+        conversation_history,
+        token,
+    )
+
+
+def _run_gemini_agent_with_token(
+    user_id,
+    message,
+    conversation_history,
+    token,
+):
+    context_handle = _MCP_AUTH_TOKEN.set(token)
+    try:
+        result = _run_gemini_agent_sync(
+            user_id=user_id,
+            message=message,
+            conversation_history=conversation_history,
+        )
+    finally:
+        _MCP_AUTH_TOKEN.reset(context_handle)
+
+    if isinstance(result, dict):
+        response = result.get("response", "")
+        result["response"] = response if isinstance(response, str) else str(response)
+        return result
+    return {
+        "success": False,
+        "error_code": "INVALID_AGENT_RESPONSE",
+        "response": str(result or "The agent returned an empty response.")
+    }

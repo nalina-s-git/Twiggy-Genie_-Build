@@ -108,7 +108,24 @@ async def main():
                     }
                 )
 
-                rejected = result.is_error
+                response_text = "\n".join(
+                    block.text
+                    for block in result.content
+                    if hasattr(block, "text")
+                )
+
+                normalized_response = (
+                    response_text.replace(" ", "").lower()
+                )
+
+                rejected = (
+                    result.is_error
+                    or (
+                        '"success":false' in normalized_response
+                        and "confirmation does not belong to this user"
+                        in response_text.lower()
+                    )
+                )
 
                 print("Tool rejected request:", rejected)
 
@@ -119,9 +136,8 @@ async def main():
                 if rejected:
                     print("\nCROSS-USER CONFIRMATION TEST PASSED!")
                 else:
-                    print(
-                        "\nTEST FAILED: User B accessed "
-                        "User A confirmation."
+                    raise AssertionError(
+                        "User B was not rejected from User A confirmation."
                     )
 
 

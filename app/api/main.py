@@ -2,7 +2,14 @@
 import sys
 import uuid
 import json
+import logging
+import hashlib
+import hmac
+import secrets
+import re
 from contextlib import asynccontextmanager
+
+logger = logging.getLogger(__name__)
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
@@ -11,7 +18,7 @@ from fastapi import FastAPI, HTTPException, Depends
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
 
-from app.user_store import users
+from app.user_store import users, credentials
 from app.mcp.server import mcp, mcp_app
 from app.auth import get_current_user, JWT_SECRET, JWT_ALGORITHM
 from app.models import UserProfile
@@ -60,16 +67,23 @@ def is_explicit_order_confirmation(message: str) -> bool:
     return normalized in accepted_phrases
 
 
+
+def is_high_value_final_confirmation(message: str) -> bool:
+    normalized = message.lower().strip().rstrip(".!?")
+    return normalized in {
+        "confirm order",
+        "yes confirm order",
+        "yes, confirm order"
+    }
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    print("API USER STORE ID:", id(users))
-    print("API INITIAL USERS:", list(users.keys()))
-    print("CONVERSATION STORE MODULE:", conversation_store.__file__)
-    print("CONVERSATION STORE ID:", id(conversation_store))
-    print(
-        "SHARED MODULE CHECK:",
-        sys.modules.get("conversation_store") is conversation_store
-    )
+    logger.debug("diagnostic_event_redacted")
+    logger.debug("diagnostic_event_redacted")
+    logger.debug("diagnostic_event_redacted")
+    logger.debug("diagnostic_event_redacted")
+    logger.debug("diagnostic_event_redacted")
 
     async with mcp.session_manager.run():
         yield
@@ -86,6 +100,30 @@ app = FastAPI(
 class RegisterRequest(BaseModel):
     user_id: str
     profile: UserProfile
+
+
+class SignupRequest(BaseModel):
+    name: str = Field(default="Twiggy User", min_length=1, max_length=80)
+    email: str = Field(min_length=5, max_length=254)
+    password: str = Field(min_length=8, max_length=128)
+    # Kept optional for compatibility with older clients that sent a profile
+    # during signup. New clients collect food preferences in a separate step.
+    profile: UserProfile | None = None
+
+
+class ProfileUpdateRequest(BaseModel):
+    city: str | None = Field(default=None, min_length=1, max_length=80)
+    diet: Literal["veg", "jain", "eggetarian", "nonveg"] | None = None
+    allergens: list[str] | None = None
+    budget: float | None = Field(default=None, ge=0)
+    address: str | None = Field(default=None, max_length=500)
+    delivery_latitude: float | None = Field(default=None, ge=-90, le=90)
+    delivery_longitude: float | None = Field(default=None, ge=-180, le=180)
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+    password: str = Field(min_length=8, max_length=128)
 
 
 class EvalTokenRequest(BaseModel):
@@ -121,8 +159,22 @@ class AddToCartRequest(BaseModel):
     quantity: int = Field(default=1, ge=1)
 
 
+class UpdateCartQuantityRequest(BaseModel):
+    dish_id: str = Field(min_length=1, max_length=32)
+    quantity: int = Field(ge=1, le=100)
+
+
+class RemoveCartItemRequest(BaseModel):
+    dish_id: str = Field(min_length=1, max_length=32)
+
+
 class PlaceOrderRequest(BaseModel):
-    confirmation_id: str
+    confirmation_id: str = Field(min_length=1, max_length=100)
+    explicit_confirmation: bool = False
+
+
+class HighValueConfirmationRequest(BaseModel):
+    confirmation_id: str = Field(min_length=1, max_length=100)
 
 
 class ChatRequest(BaseModel):
@@ -144,6 +196,46 @@ def create_access_token(user_id: str):
         JWT_SECRET,
         algorithm=JWT_ALGORITHM
     )
+
+
+def normalize_auth_email(email: str) -> str:
+    normalized = email.strip().lower()
+
+    if not re.fullmatch(
+        r"[^@\s]+@[^@\s]+\.[^@\s]+",
+        normalized
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="A valid email address is required."
+        )
+
+    return normalized
+
+
+def password_digest(password: str, salt: bytes) -> bytes:
+    return hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt,
+        310000
+    )
+
+
+def authentication_response(user_id: str):
+    account = next(
+        (record for record in credentials.values()
+         if isinstance(record, dict) and record.get("user_id") == user_id),
+        {}
+    )
+    return {
+        "user_id": user_id,
+        "name": account.get("name", ""),
+        "token": create_access_token(user_id),
+        "token_type": "bearer",
+        "expires_in": TOKEN_EXPIRY_HOURS * 3600,
+        "profile": users[user_id]
+    }
 
 
 @app.get("/")
@@ -173,9 +265,9 @@ def create_eval_token(request: EvalTokenRequest):
 
     users[user_id] = profile
 
-    print("API TOKEN CREATED:", user_id)
-    print("API USER STORE ID:", id(users))
-    print("API USERS AFTER CREATION:", list(users.keys()))
+    logger.debug("diagnostic_event_redacted")
+    logger.debug("diagnostic_event_redacted")
+    logger.debug("diagnostic_event_redacted")
 
     token = create_access_token(user_id)
 
@@ -202,6 +294,116 @@ def register_user(request: RegisterRequest):
         "user_id": request.user_id,
         "profile": request.profile
     }
+
+
+
+@app.post("/api/auth/signup")
+def signup_user(request: SignupRequest):
+    email = normalize_auth_email(request.email)
+    name = request.name.strip()
+
+    if not name:
+        raise HTTPException(
+            status_code=422,
+            detail="A name is required."
+        )
+
+    if email in credentials:
+        raise HTTPException(
+            status_code=409,
+            detail="An account with this email already exists."
+        )
+
+    user_id = "usr_" + uuid.uuid4().hex[:16]
+    salt = secrets.token_bytes(16)
+    digest = password_digest(request.password, salt)
+
+    # Account creation is deliberately independent from food preferences
+    # and the delivery address. Defaults keep the account usable until setup.
+    users[user_id] = request.profile or UserProfile(city="Bengaluru")
+    credentials[email] = {
+        "user_id": user_id,
+        "name": name,
+        "salt": salt.hex(),
+        "password_hash": digest.hex()
+    }
+
+    return authentication_response(user_id)
+
+
+@app.patch("/api/profile")
+def update_profile(
+    request: ProfileUpdateRequest,
+    user_id: str = Depends(get_current_user)
+):
+    profile = users.get(user_id)
+    if profile is None:
+        raise HTTPException(status_code=404, detail="User profile not found.")
+
+    updates = request.model_dump(exclude_unset=True)
+    if not updates:
+        raise HTTPException(status_code=400, detail="No profile changes were supplied.")
+
+    if "city" in updates:
+        city = updates["city"]
+        if city is None or not city.strip():
+            raise HTTPException(status_code=422, detail="A delivery city is required.")
+        updates["city"] = city.strip()
+
+    if "address" in updates and updates["address"] is not None:
+        address = updates["address"].strip()
+        updates["address"] = address or None
+
+    if "allergens" in updates and updates["allergens"] is not None:
+        updates["allergens"] = [item.strip() for item in updates["allergens"] if item.strip()]
+
+    updated_profile = profile.model_copy(update=updates)
+    users[user_id] = updated_profile
+
+    # A changed profile/address must not leave a confirmation containing
+    # an old address or old dietary/budget assumptions usable.
+    order_service.invalidate_pending_confirmations(user_id)
+
+    return {"user_id": user_id, "profile": updated_profile}
+
+
+@app.post("/api/auth/login")
+def login_user(request: LoginRequest):
+    email = normalize_auth_email(request.email)
+    record = credentials.get(email)
+
+    # Use a generic error to avoid revealing whether an account exists.
+    if not isinstance(record, dict):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid email or password."
+        )
+
+    try:
+        salt = bytes.fromhex(record["salt"])
+        expected = bytes.fromhex(record["password_hash"])
+        actual = password_digest(request.password, salt)
+    except (KeyError, ValueError, TypeError):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid email or password."
+        )
+
+    if not hmac.compare_digest(actual, expected):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid email or password."
+        )
+
+    user_id = record.get("user_id")
+
+    if not user_id or user_id not in users:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid email or password."
+        )
+
+    return authentication_response(user_id)
 
 
 @app.get("/api/restaurants")
@@ -267,12 +469,50 @@ def view_cart(
     return cart_service.view_cart(user_id)
 
 
+@app.patch("/api/cart/quantity")
+def update_cart_quantity(
+    request: UpdateCartQuantityRequest,
+    user_id: str = Depends(get_current_user)
+):
+    try:
+        return cart_service.set_quantity(
+            user_id, request.dish_id, request.quantity
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/cart/remove")
+def remove_cart_item(
+    request: RemoveCartItemRequest,
+    user_id: str = Depends(get_current_user)
+):
+    try:
+        return cart_service.remove_from_cart(user_id, request.dish_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @app.post("/api/orders/preview")
 def preview_order(
     user_id: str = Depends(get_current_user)
 ):
     try:
         return order_service.preview_order(user_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/orders/confirm-high-value")
+def confirm_high_value_order(
+    request: HighValueConfirmationRequest,
+    user_id: str = Depends(get_current_user)
+):
+    try:
+        order_service.authorize_high_value_confirmation(
+            user_id, request.confirmation_id
+        )
+        return {"success": True, "confirmation_id": request.confirmation_id}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -285,7 +525,8 @@ def place_order(
     try:
         return order_service.place_order(
             user_id,
-            request.confirmation_id
+            request.confirmation_id,
+            explicit_confirmation=request.explicit_confirmation
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -322,28 +563,41 @@ async def chat(
     token = credentials.credentials
 
     try:
-        print("\n--- CHAT REQUEST ---")
-        print("CHAT USER ID:", user_id)
-        print("CHAT MESSAGE:", request.message)
+        logger.debug("diagnostic_event_redacted")
+        logger.debug("diagnostic_event_redacted")
+        logger.debug("diagnostic_event_redacted")
 
         # Always check pending confirmation before calling Gemini.
         pending = get_pending_confirmation(user_id)
 
-        print(
-            "CHAT CONFIRMATION CHECK:",
-            user_id,
-            "PENDING FOUND" if pending else "NO PENDING CONFIRMATION"
-        )
+        # Safely discard a pending preview without placing an order.
+        normalized_message = re.sub(r"[^a-z0-9 ]", "", request.message.lower()).strip()
+        cancellation_phrases = {
+            "cancel", "cancel order", "cancel it", "cancel my order",
+            "cancel pending order", "cancel my pending order",
+            "cancel confirmation", "discard order preview",
+            "discard preview", "dont place the order",
+            "do not place the order", "never mind", "no thanks"
+        }
+        if pending and normalized_message in cancellation_phrases:
+            order_service.invalidate_pending_confirmations(user_id)
+            clear_pending_confirmation(user_id)
+            response = "Your pending order preview was cancelled. Your cart is unchanged."
+            add_message(user_id, "user", request.message)
+            add_message(user_id, "assistant", response)
+            return {"response": response, "user_id": user_id}
+
+        logger.debug("diagnostic_event_redacted")
 
         if pending:
-            print("PENDING CONFIRMATION DATA:", pending)
+            logger.debug("diagnostic_event_redacted")
 
         # Handle explicit order confirmation.
         if (
             pending
             and is_explicit_order_confirmation(request.message)
         ):
-            print("EXPLICIT ORDER CONFIRMATION RECEIVED:", user_id)
+            logger.debug("diagnostic_event_redacted")
 
             if (
                 pending.get("is_high_value", False)
@@ -373,6 +627,36 @@ async def chat(
                     detail="Pending confirmation ID is missing."
                 )
 
+            if pending.get("is_high_value", False):
+                if not is_high_value_final_confirmation(request.message):
+                    response = (
+                        "This high-value order requires a separate final confirmation. "
+                        "Reply exactly 'confirm order' to proceed."
+                    )
+                    add_message(user_id, "user", request.message)
+                    add_message(user_id, "assistant", response)
+                    return {
+                        "response": response,
+                        "user_id": user_id
+                    }
+
+                try:
+                    order_service.authorize_high_value_confirmation(
+                        user_id,
+                        confirmation_id
+                    )
+                except ValueError as exc:
+                    response = (
+                        "I couldn't verify the high-value confirmation. "
+                        f"{exc} Please preview your order again."
+                    )
+                    add_message(user_id, "user", request.message)
+                    add_message(user_id, "assistant", response)
+                    return {
+                        "response": response,
+                        "user_id": user_id
+                    }
+
             # Place the order through the authenticated MCP server.
             result = await call_mcp_tool(
                 token=token,
@@ -383,7 +667,7 @@ async def chat(
                 }
             )
 
-            print("CHAT ORDER PLACEMENT RESULT:", result)
+            logger.debug("diagnostic_event_redacted")
 
             order_data = None
 
@@ -409,19 +693,18 @@ async def chat(
             )
 
             if order_succeeded:
+                logger.info("order_placement_succeeded")
                 response = (
                     "Your order has been successfully placed!\n"
                     + json.dumps(order_data, indent=2)
                 )
 
-                print(
-                    "CHAT ORDER PLACEMENT SUCCESS:",
-                    order_data["order_id"]
-                )
+                logger.debug("diagnostic_event_redacted")
 
                 clear_pending_confirmation(user_id)
 
             else:
+                logger.warning("order_placement_failed")
                 error_message = ""
 
                 if isinstance(order_data, dict):
@@ -444,10 +727,7 @@ async def chat(
                     + " Please preview your order again."
                 )
 
-                print(
-                    "CHAT ORDER PLACEMENT FAILED:",
-                    error_message
-                )
+                logger.debug("diagnostic_event_redacted")
 
                 # Keep pending confirmation on failure so the user
                 # can retry or investigate the problem.
@@ -476,17 +756,45 @@ async def chat(
         else:
             agent_message = request.message
 
-        response = await run_gemini_agent(
+        agent_result = await run_gemini_agent(
             agent_message,
             token,
             user_id
         )
 
+        if not isinstance(agent_result, dict):
+            agent_result = {
+                "success": False,
+                "error_code": "INVALID_AGENT_RESPONSE",
+                "response": "Twiggy Genie returned an invalid chat response."
+            }
+
+        response_text = agent_result.get("response", "")
+        if not isinstance(response_text, str):
+            response_text = str(response_text or "")
+
+        if not agent_result.get("success", False):
+            error_code = str(agent_result.get("error_code") or "AGENT_REQUEST_FAILED")
+            if error_code in {"GEMINI_QUOTA_EXHAUSTED", "GEMINI_RATE_LIMITED"}:
+                http_status = 429
+            elif error_code == "GEMINI_PROVIDER_UNAVAILABLE":
+                http_status = 503
+            else:
+                http_status = 502
+
+            logger.warning("chat_request_failed code=%s", error_code)
+            raise HTTPException(
+                status_code=http_status,
+                detail=response_text or "Twiggy Genie could not complete this request.",
+                headers={"X-Twiggy-Error-Code": error_code}
+            )
+
         add_message(user_id, "user", request.message)
-        add_message(user_id, "assistant", response)
+        add_message(user_id, "assistant", response_text)
 
         return {
-            "response": response,
+            "success": True,
+            "response": response_text,
             "user_id": user_id
         }
 
@@ -494,7 +802,7 @@ async def chat(
         raise
 
     except Exception as exc:
-        print("CHAT PROCESSING ERROR:", repr(exc))
+        logger.debug("diagnostic_event_redacted")
 
         raise HTTPException(
             status_code=500,

@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Twiggy Genie</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header>
+  <h1>Twiggy Genie</h1>
+  <span id="who">Not connected</span>
+  <button id="signout" class="ghost" hidden>Sign out</button>
+</header>
+
+<section id="connect" class="card">
+  <h2 id="connect-title">Log in</h2>
+  <form id="login">
+    <div class="grid">
+      <label>Email <input name="email" type="email" autocomplete="username" minlength="5" maxlength="254" required></label>
+      <label>Password <input name="password" type="password" autocomplete="current-password" minlength="8" maxlength="128" required></label>
+    </div>
+    <button>Log in</button>
+  </form>
+
+  <h2 id="signup-heading">Create an account</h2>
+  <form id="new-session">
+    <div class="grid">
+      <label>Full name <input name="name" type="text" autocomplete="name" minlength="1" maxlength="80" required></label>
+      <label>Email <input name="email" type="email" autocomplete="email" minlength="5" maxlength="254" required></label>
+      <label>Password (8+ characters) <input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label>
+      <label>Confirm password <input name="confirm_password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label>
+    </div>
+    <button value="signup">Sign up</button>
+  </form>
+
+  <form id="profile-setup" hidden>
+    <p class="hint">Your account is created. Set your food preferences now, or skip and continue with the defaults.</p>
+    <div class="grid">
+      <label>City <input name="city" value="Bengaluru" maxlength="80" required></label>
+      <label>Diet
+        <select name="diet">
+          <option value="veg">veg</option><option value="jain">jain</option>
+          <option value="eggetarian">eggetarian</option><option value="nonveg" selected>nonveg</option>
+        </select>
+      </label>
+      <label class="wide">Allergens (comma separated) <input name="allergens" placeholder="peanut, dairy"></label>
+      <label>Budget (₹) <input name="budget" type="number" min="0" step="1" value="500" required></label>
+    </div>
+    <button>Save preferences &amp; continue</button>
+    <button id="skip-profile" type="button" class="ghost">Skip for now</button>
+  </form>
+
+  <details id="test-session-wrap">
+    <summary>Developer test session</summary>
+    <form id="test-session">
+      <p class="hint">Create a temporary evaluation session; this does not create an account.</p>
+      <div class="grid">
+        <label>City <input name="city" value="Bengaluru" required></label>
+        <label>Diet <select name="diet"><option>veg</option><option>jain</option><option>eggetarian</option><option selected>nonveg</option></select></label>
+        <label>Allergens <input name="allergens" placeholder="peanut, dairy"></label>
+        <label>Budget (₹) <input name="budget" type="number" min="0" value="500"></label>
+        <label class="wide">Delivery address (optional) <input name="address"></label>
+        <label>Latitude (optional) <input name="lat" type="number" step="any" min="-90" max="90"></label>
+        <label>Longitude (optional) <input name="lon" type="number" step="any" min="-180" max="180"></label>
+      </div>
+      <button class="ghost">Create test session</button>
+    </form>
+  </details>
+
+  <form id="use-token">
+    <label>Or paste an existing token <input name="token" type="password" autocomplete="off" required></label>
+    <button class="ghost">Use token</button>
+  </form>
+</section>
+
+<p id="alert" role="alert" hidden></p>
+
+<main id="app" hidden>
+  <nav aria-label="Sections">
+    <button data-tab="chat" class="on">Chat</button>
+    <button data-tab="browse">Menu</button>
+    <button data-tab="side">Cart &amp; orders</button>
+    <button data-tab="activity">Tools</button>
+  </nav>
+
+  <section id="chat" class="card pane on">
+    <h2>Chat</h2>
+    <div id="messages" aria-live="polite"></div>
+    <form id="chat-form">
+      <input name="message" maxlength="5000" placeholder="Ask Genie…" autocomplete="off" required>
+      <button>Send</button>
+    </form>
+  </section>
+
+  <section id="browse" class="card pane">
+    <h2>Menu</h2>
+    <form id="search">
+      <div class="grid">
+        <label>City <input name="city"></label>
+        <label>Cuisine <input name="cuisine" placeholder="any"></label>
+        <label>Maximum dish price (₹) <input name="max_price" type="number" min="1" max="100000" step="1" placeholder="e.g. 450"></label>
+        <label>Name contains <input name="name"></label>
+      </div>
+      <p class="hint">Optional price limit: after selecting a restaurant, only dishes at or below this amount will be shown.</p>
+      <button class="ghost">Search restaurants</button>
+    </form>
+    <select id="restaurants" hidden aria-label="Restaurant"></select>
+    <ul id="menu" class="rows"></ul>
+  </section>
+
+  <section id="side" class="card pane">
+    <h2>Cart <button id="refresh-cart" class="ghost small">Refresh</button></h2>
+    <ul id="cart" class="rows"></ul>
+    <p class="total">Total <strong id="total">₹0</strong></p>
+    <button id="preview">Preview order</button>
+    <h2>Order status</h2>
+    <form id="track"><input name="order_id" placeholder="Order ID" required><button class="ghost">Track</button></form>
+    <ul id="orders" class="rows"></ul>
+  </section>
+
+  <section id="activity" class="card pane">
+    <h2>MCP tool activity</h2>
+    <p class="hint">Shows calls made by this screen. Calls the agent makes during chat are not returned by <code>/api/chat</code>.</p>
+    <ol id="log"></ol>
+  </section>
+</main>
+
+<dialog id="order-dialog">
+  <h2 id="dialog-title">Order preview</h2>
+  <div id="dialog-body"></div>
+  <p id="dialog-error" role="alert" hidden></p>
+  <div class="actions">
+    <button id="dialog-cancel" class="ghost">Back</button>
+    <button id="dialog-confirm">Confirm order</button>
+  </div>
+</dialog>
+<script src="app.js"></script>
+</body>
+</html>

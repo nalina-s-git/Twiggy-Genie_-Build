@@ -1,11 +1,50 @@
+﻿# Secrets
 .env
 .env.*
 !.env.example
+
+# Python
 .venv/
-__pycache__/
+**/__pycache__/
 *.py[cod]
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+
+# Logs and local diagnostics
 *.log
+.twiggy_eval_diag/
+data/agent_metrics.jsonl
+
+# Historical evaluation output (results are documented separately)
+data/evaluation_runs/
+
+# Backups and temporary patches
+*.bak
+*.bak_*
+*.backup
+*.backup_*
+*.part*_backup
+*.before-*
+*.ps1.bak*
+
+# Local snapshots and duplicate project copies
+/backup*/
+/.backup*/
+/Twiggy-Genie-*/
+/twiggy-*/
+/claude_audit_upload/
+/genie_web_backup/
+/genie_web/**/__pycache__/
+/genie_web/**/.pytest_cache/
+
+# Archives
 *.zip
+*.7z
+*.rar
+
+# Local IDE / OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

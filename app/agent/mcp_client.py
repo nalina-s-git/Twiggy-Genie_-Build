@@ -36,6 +36,7 @@ async def get_mcp_tools(token: str):
                 ]
 
 
+
 async def call_mcp_tool(
     token: str,
     tool_name: str,
@@ -62,11 +63,25 @@ async def call_mcp_tool(
                     arguments
                 )
 
+                structured_content = getattr(
+                    result,
+                    "structuredContent",
+                    None
+                )
+
+                if structured_content is None:
+                    structured_content = getattr(
+                        result,
+                        "structured_content",
+                        None
+                    )
+
                 return {
                     "is_error": result.is_error,
                     "content": [
                         item.text
                         for item in result.content
                         if hasattr(item, "text")
-                    ]
+                    ],
+                    "structuredContent": structured_content
                 }

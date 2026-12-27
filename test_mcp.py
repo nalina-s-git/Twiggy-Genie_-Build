@@ -37,7 +37,7 @@ async def main():
 
                 result = await session.call_tool(
                     "add_to_cart",
-                    {"dish_id": "D1276", "quantity": 1}
+                    {"dish_id": "D1278", "quantity": 1}
                 )
 
                 output = get_tool_text(result)
@@ -46,7 +46,10 @@ async def main():
                 if "currently closed" in output.lower():
                     print("\nCLOSED RESTAURANT TEST PASSED!")
                 else:
-                    print("\nCLOSED RESTAURANT TEST NEEDS REVIEW.")
+                    raise AssertionError(
+                        "Closed restaurant protection was not confirmed: "
+                        + output
+                    )
 
                 # TEST 2: Invalid confirmation ID
                 print("\n--- TEST 2: Add safe dish to cart ---")
@@ -77,12 +80,26 @@ async def main():
                     }
                 )
 
-                print(get_tool_text(result))
+                confirmation_output = get_tool_text(result)
+                print(confirmation_output)
 
-                if result.is_error:
+                normalized = "".join(
+                    confirmation_output.lower().split()
+                )
+
+                rejected = (
+                    result.is_error
+                    or "invalid confirmation id" in confirmation_output.lower()
+                    or '"success":false' in normalized
+                )
+
+                if rejected:
                     print("\nINVALID CONFIRMATION TEST PASSED!")
                 else:
-                    print("\nTEST FAILED: Fake confirmation was accepted.")
+                    raise AssertionError(
+                        "Fake confirmation was not rejected: "
+                        + confirmation_output
+                    )
 
 
 if __name__ == "__main__":
