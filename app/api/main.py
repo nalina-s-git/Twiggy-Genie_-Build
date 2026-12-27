@@ -15,6 +15,8 @@ from typing import Literal
 
 import jwt
 from fastapi import FastAPI, HTTPException, Depends
+from fastapi.responses import FileResponse
+from pathlib import Path
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
 
@@ -238,12 +240,19 @@ def authentication_response(user_id: str):
     }
 
 
-@app.get("/")
+WEB_DIR = Path(__file__).resolve().parents[2] / "genie_web"
+
+@app.get("/", include_in_schema=False)
 def home():
-    return {
-        "message": "Welcome to Twiggy Commerce API",
-        "status": "running"
-    }
+    return FileResponse(WEB_DIR / "index.html")
+
+@app.get("/app.js", include_in_schema=False)
+def frontend_js():
+    return FileResponse(WEB_DIR / "app.js", media_type="application/javascript")
+
+@app.get("/styles.css", include_in_schema=False)
+def frontend_css():
+    return FileResponse(WEB_DIR / "styles.css", media_type="text/css")
 
 
 @app.post(
