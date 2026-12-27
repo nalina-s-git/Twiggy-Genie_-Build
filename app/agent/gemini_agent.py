@@ -560,6 +560,12 @@ Language support (bonus feature):
   amounts, and MCP tool arguments faithful to the catalog and API schema.
 - Do not infer diet, allergy, address, or confirmation consent from ambiguous
   Hinglish wording; ask one clear clarification question instead.
+- Reply in the same language as the latest user message. If the user writes in
+  English, respond in English; never switch to Hindi unless requested.
+- For a Jain profile, recommend or add a dish only when the catalog explicitly
+  marks `jain_friendly` as true. Treat missing, null, false, or unrecognized
+  Jain suitability as unsafe; never infer suitability from a dish name or cuisine.
+  If no verified dish remains, clearly say no verified Jain-friendly dishes were found.
 
 General rules:
 
@@ -1188,6 +1194,11 @@ def extract_add_to_cart_details(message):
     if quantity is None or not dish_name:
         return None
 
+    # An explicit catalog ID is authoritative; never fuzzy-match it as a name.
+    explicit_dish_id = re.search(r"\bD\d{4,5}\b", message, re.IGNORECASE)
+    if explicit_dish_id:
+        dish_name = explicit_dish_id.group(0).upper()
+
     return {
         "dish_name": dish_name,
         "quantity": quantity,
@@ -1328,6 +1339,21 @@ def resolve_dish_for_cart(
             return {
                 "success": False,
                 "error": "Could not retrieve the restaurant menu."
+            }
+
+        explicit_id = re.fullmatch(r"D\d{4,5}", str(dish_name).strip(), re.IGNORECASE)
+        if explicit_id:
+            wanted_id = explicit_id.group(0).upper()
+            id_matches = [
+                dish for dish in dishes
+                if isinstance(dish, dict)
+                and str(dish.get("id") or dish.get("dish_id") or "").upper() == wanted_id
+            ]
+            if len(id_matches) == 1:
+                return {"success": True, "dish": id_matches[0]}
+            return {
+                "success": False,
+                "error": f"Dish ID {wanted_id} was not found in this restaurant's eligible menu.",
             }
 
         search_name = normalize_text(dish_name)
@@ -1605,7 +1631,7 @@ def format_restaurant_search_result(payload):
         line = f"{index}. **{name}**"
 
         if rating is not None:
-            line += f" â€” Rating: {rating}"
+            line += f" Ã¢â‚¬â€ Rating: {rating}"
 
         if cuisine:
             line += f"\n   Cuisine: {cuisine}"
@@ -2017,11 +2043,11 @@ def format_order_preview(preview):
         price = item.get("price")
 
         lines.append(
-            f"{index}. {name} Ã— {quantity}"
+            f"{index}. {name} Ãƒâ€” {quantity}"
         )
 
         if price is not None:
-            lines.append(f"   Price: â‚¹{price}")
+            lines.append(f"   Price: Ã¢â€šÂ¹{price}")
 
     total = (
         preview.get("total")
@@ -2030,7 +2056,7 @@ def format_order_preview(preview):
     )
 
     if total is not None:
-        lines.append(f"\nTotal: â‚¹{total}")
+        lines.append(f"\nTotal: Ã¢â€šÂ¹{total}")
 
     lines.append(
         "\nWould you like me to place this order?"
@@ -2347,11 +2373,34 @@ def retrieve_restaurant_menu(
             ]
 
             if not matching_restaurants:
-                return {
-                    "success": False,
-                    "message": f"I couldn't find the restaurant '{restaurant_name}'."
-                }
-            if len(matching_restaurants) > 1:
+                # Search results may omit a valid exact catalog match. Resolve
+                # only an exact local name, constrained to the profile city.
+                local_matches = [
+                    item for item in commerce_service.restaurants
+                    if isinstance(item, dict)
+                    and normalize_text(item.get("name")) == normalized_name
+                    and (
+                        not profile
+                        or commerce_service.normalize_city(item.get("city"))
+                        == commerce_service.normalize_city(
+                            profile.get("city") if isinstance(profile, dict)
+                            else getattr(profile, "city", None)
+                        )
+                    )
+                ]
+                if len(local_matches) == 1:
+                    restaurant = local_matches[0]
+                elif len(local_matches) > 1:
+                    return {
+                        "success": False,
+                        "message": "I found multiple exact restaurant matches. Please specify the restaurant ID.",
+                    }
+                else:
+                    return {
+                        "success": False,
+                        "message": f"I couldn't find the restaurant '{restaurant_name}'."
+                    }
+            elif len(matching_restaurants) > 1:
                 return {
                     "success": False,
                     "message": (
@@ -2359,8 +2408,8 @@ def retrieve_restaurant_menu(
                         "Please select the exact restaurant."
                     )
                 }
-
-            restaurant = matching_restaurants[0]
+            else:
+                restaurant = matching_restaurants[0]
             restaurant_id = (
                 restaurant.get("restaurant_id") or restaurant.get("id")
             )
@@ -3382,7 +3431,7 @@ def build_time_of_day_suggestions(profile, now=None, service=None):
             "success": True,
             "response": (
                 f"It's time for {label.lower()}, but I couldn't find an "
-                f"open dish in {city} within your ₹{budget:g} budget and "
+                f"open dish in {city} within your â‚¹{budget:g} budget and "
                 "profile filters. Try increasing your budget or another time."
             ),
         }
@@ -3390,7 +3439,7 @@ def build_time_of_day_suggestions(profile, now=None, service=None):
     lines = [f"Here are some {label.lower()} ideas for {city}:"]
     for meal_match, rating, price, restaurant, dish in candidates[:5]:
         lines.append(
-            f"• {dish.get('name', 'Menu item')} — ₹{price:g} at "
+            f"â€¢ {dish.get('name', 'Menu item')} â€” â‚¹{price:g} at "
             f"{restaurant.get('name', 'restaurant')} "
             f"(rating {rating:g}/5)"
         )
@@ -4262,6 +4311,64 @@ def run_gemini_tool_loop(
             "response": message
         }
 # ============================================================
+# LATEST ORDER TRACKING
+# ============================================================
+
+def handle_latest_order_tracking(message, user_id, metrics=None):
+    """Resolve and track only this authenticated user's most recent order."""
+    text_value = normalize_text(message or "")
+    patterns = (
+        r"\btrack\s+(?:my\s+)?(?:latest|last|most recent)\s+order\b",
+        r"\b(?:latest|last|most recent)\s+order\s+(?:status|details|tracking)\b",
+        r"\bwhere\s+is\s+my\s+(?:latest|last)\s+order\b",
+    )
+    if not any(re.search(pattern, text_value) for pattern in patterns):
+        return None
+
+    try:
+        with order_service._lock:
+            owned = [
+                order.copy()
+                for order in order_service.orders.values()
+                if isinstance(order, dict) and order.get("user_id") == user_id
+            ]
+        if not owned:
+            return {"success": True, "response": "You have no placed orders yet."}
+
+        latest = max(owned, key=lambda item: float(item.get("created_at", 0) or 0))
+        order_id = latest.get("order_id")
+        if not order_id:
+            return {"success": False, "response": "I couldn't identify your latest order safely. Please provide its order ID."}
+
+        if metrics is not None:
+            metrics["tool_calls"] = metrics.get("tool_calls", 0) + 1
+            metrics.setdefault("tool_call_names", []).append("track_order")
+            metrics["mcp_tool_executions"] = metrics.get("mcp_tool_executions", 0) + 1
+        result = call_mcp_tool("track_order", {"order_id": order_id})
+        payload = parse_tool_payload(result)
+        if not isinstance(payload, dict) or is_structured_failure(payload):
+            return {"success": False, "response": "I couldn't retrieve your latest order status. Please share the order ID and I'll check it."}
+
+        restaurant = commerce_service.get_restaurant(payload.get("restaurant_id")) or {}
+        items = payload.get("items", [])
+        item_text = ", ".join(
+            f"{item.get('name', item.get('dish_id', 'Item'))} x{item.get('quantity', 1)}"
+            for item in items if isinstance(item, dict)
+        ) if isinstance(items, list) else ""
+        lines = [
+            f"Latest order: {payload.get('order_id', order_id)}",
+            f"Restaurant: {restaurant.get('name', payload.get('restaurant_id', 'Unavailable'))}",
+            f"Items: {item_text or 'Unavailable'}",
+            f"Total: â‚¹{payload.get('total', 'Unavailable')}",
+            f"Current status: {payload.get('status', 'Unavailable')}",
+        ]
+        return {"success": True, "response": "\n".join(lines), "order": payload}
+    except Exception as error:
+        _log_output(f"[LATEST ORDER TRACKING ERROR] {error}")
+        return {"success": False, "response": "I couldn't retrieve your latest order right now. Please provide its order ID and I'll track it."}
+
+
+# ============================================================
 # MAIN GEMINI AGENT - REQUEST INTEGRATION
 # ============================================================
 
@@ -4368,7 +4475,15 @@ def process_gemini_user_request(
             }
 
         # ----------------------------------------------------
-        # 5. CHECK PENDING ORDER
+        # 5. LATEST ORDER TRACKING (read-only; independent of cart state)
+        # ----------------------------------------------------
+
+        latest_tracking = handle_latest_order_tracking(request_message, user_id, metrics)
+        if latest_tracking is not None:
+            return latest_tracking
+
+        # ----------------------------------------------------
+        # 6. CHECK PENDING ORDER
         # ----------------------------------------------------
 
         pending_order = get_user_pending_order(user_id)
