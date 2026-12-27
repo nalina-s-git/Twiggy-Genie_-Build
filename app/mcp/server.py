@@ -49,7 +49,7 @@ class JWTTokenVerifier(TokenVerifier):
                 client_id=user_id,
                 subject=user_id,
                 scopes=["twiggy"],
-                expires_at=int(expires_at) if expires_at else None
+                expires_at=int(expires_at) if expires_at else None,
             )
 
         except jwt.ExpiredSignatureError:
@@ -61,7 +61,10 @@ class JWTTokenVerifier(TokenVerifier):
             return None
 
         except Exception as exc:
-            logger.debug("diagnostic_event_redacted")
+            logger.error(
+               "MCP token verification failed: %s",
+                type(exc).__name__
+            )
             return None
 
 
