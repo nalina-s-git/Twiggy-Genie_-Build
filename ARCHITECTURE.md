@@ -96,3 +96,18 @@ flowchart TD
 ## System Architecture
 
 ![Twiggy Genie System Architecture](twiggy-system-architecture.png)
+
+## Conceptual Data Model
+
+Logical relationships between the JSON datasets and in-memory application state (not actual database tables).
+
+```mermaid
+erDiagram
+    USER_PROFILE ||--o{ CART_ITEM : owns
+    USER_PROFILE ||--o{ ORDER : places
+    RESTAURANT ||--o{ DISH : offers
+    RESTAURANT ||--o{ ORDER : receives
+    ORDER ||--|{ ORDER_ITEM : contains
+    DISH ||--o{ CART_ITEM : selected
+    DISH ||--o{ ORDER_ITEM : referenced
+```
